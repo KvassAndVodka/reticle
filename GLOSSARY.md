@@ -15,3 +15,11 @@ _Avoid_: Agent, tool, CLI
 **Session**:
 One running conversation between the user and a Harness, about one piece of work.
 _Avoid_: Agent, run, chat
+
+**Checkpoint**:
+A point where a Session waits for the user's decision before it goes on: plan approval, a permission request, or diff review.
+_Avoid_: Gate, approval, prompt
+
+**Interjection**:
+Something the user starts in a running Session without being asked, such as a question or an interrupt.
+_Avoid_: Interrupt (one kind of Interjection), message
