@@ -16,6 +16,10 @@ _Avoid_: Agent, tool, CLI
 One running conversation between the user and a Harness, about one piece of work.
 _Avoid_: Agent, run, chat
 
+**Plan**:
+What a Session proposes to do, which the user approves before the Session changes any files.
+_Avoid_: Todo list, proposal
+
 **Checkpoint**:
 A point where a Session waits for the user's decision before it goes on: plan approval, a permission request, or diff review.
 _Avoid_: Gate, approval, prompt
