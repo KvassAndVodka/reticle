@@ -254,6 +254,230 @@ main header {
   overflow-wrap: anywhere;
 }
 
+.tabs {
+  display: flex;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.tabs button {
+  margin-bottom: -1px;
+  border-color: transparent;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
+  background: none;
+  color: var(--muted);
+}
+
+.tabs button[aria-selected='true'] {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+}
+
+.diff {
+  flex: 1;
+  min-height: 8rem;
+  overflow: auto;
+}
+
+.diff-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.diff-warning {
+  margin-top: 0.5rem;
+  padding: 0.4rem 0.75rem;
+  border-left: 3px solid #8a4b00;
+  background: #fdf3e4;
+  overflow-wrap: anywhere;
+}
+
+.diff-warning ul {
+  padding-left: 1.25rem;
+  list-style: disc;
+}
+
+.diff-warning pre {
+  margin: 0.25rem 0 0;
+  white-space: pre-wrap;
+}
+
+.diff-file {
+  margin-top: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  /* Skips layout of files that are off screen. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 12rem;
+}
+
+.diff-file header {
+  align-items: center;
+  padding: 0.4rem 0.75rem;
+}
+
+.diff-file h3 {
+  margin: 0;
+  font: 600 0.9rem/1.4 ui-monospace, monospace;
+  overflow-wrap: anywhere;
+}
+
+.diff-file header button {
+  margin-left: auto;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.85rem;
+}
+
+.diff-file > .meta {
+  padding: 0 0.75rem 0.5rem;
+}
+
+.diff-file > .diff-warning {
+  margin: 0;
+}
+
+.diff-hunk {
+  font: 0.85rem/1.5 ui-monospace, monospace;
+}
+
+.diff-hunk-header {
+  padding: 0.2rem 0.75rem;
+  background: var(--surface);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.diff-hunk [role='button']:not([aria-disabled='true']) {
+  cursor: pointer;
+}
+
+.diff-hunk [role='button']:focus-visible {
+  outline-offset: -2px;
+}
+
+.diff-line {
+  display: grid;
+  grid-template-columns: 1.6rem 3rem 3rem minmax(0, 1fr);
+}
+
+.diff-text {
+  padding-right: 0.75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff-number {
+  padding-right: 0.5rem;
+  color: var(--muted);
+  text-align: right;
+  user-select: none;
+}
+
+.diff-added {
+  background: #e7f6ea;
+}
+
+.diff-deleted {
+  background: #fdeceb;
+}
+
+.diff-line:hover .diff-text:not([aria-disabled='true']) {
+  text-decoration: underline dotted var(--muted);
+}
+
+.diff-note {
+  display: block;
+  padding-left: 7.6rem;
+  color: var(--muted);
+}
+
+.diff-add {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--accent);
+  line-height: inherit;
+}
+
+.diff-add:disabled {
+  visibility: hidden;
+}
+
+/* Always visible without a mouse. */
+@media (hover: hover) {
+  .diff-add {
+    opacity: 0;
+  }
+
+  .diff-line:hover .diff-add,
+  .diff-add:focus-visible {
+    opacity: 1;
+  }
+}
+
+.diff-comment {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-block: 1px solid var(--line);
+  background: var(--surface);
+  font: 15px/1.45 system-ui, sans-serif;
+}
+
+.diff-comment input {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.attachments ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  max-height: 8rem;
+  overflow: auto;
+}
+
+.attachments li {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding-left: 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.attachments li button {
+  padding: 0.1rem 0.5rem;
+  border: 0;
+  background: none;
+}
+
+.attachments summary {
+  margin-top: 0.4rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.attachments pre {
+  max-height: 30vh;
+  margin: 0.25rem 0 0;
+  padding: 0.75rem;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* The Plan is what the user reads now; it gets most of the height. */
 .plan {
   flex: 4;
@@ -407,6 +631,18 @@ main header {
 
   .session-close {
     padding: 0.5rem 0.75rem;
+  }
+
+  .diff-line {
+    grid-template-columns: 1.6rem 2.2rem 2.2rem minmax(0, 1fr);
+  }
+
+  .diff-number {
+    padding-right: 0.3rem;
+  }
+
+  .diff-note {
+    padding-left: 6rem;
   }
 
   .hint {

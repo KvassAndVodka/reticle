@@ -202,7 +202,13 @@ export function createDaemonServer(options: DaemonServerOptions) {
         return;
       }
 
-      const promptMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/prompt$/);
+      const diffMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/diff$/);
+      if (method === 'GET' && diffMatch) {
+        sendJson(res, 200, await options.sessionManager.getSessionDiff(diffMatch[1]));
+        return;
+      }
+
+      const promptMatch =url.pathname.match(/^\/api\/sessions\/([^/]+)\/prompt$/);
       if (method === 'POST' && promptMatch) {
         const body = await readJsonBody(req);
         const text = typeof body.text === 'string' ? body.text : '';

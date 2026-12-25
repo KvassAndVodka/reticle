@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { AcpClient, type PermissionDecision, type PermissionRequest } from './acp-client.ts';
-import type { Checkpoint, DaemonEvent, HarnessSpawnConfig, SessionInfo, SessionStatus } from './types.ts';
+import type {
+  Checkpoint,
+  DaemonEvent,
+  HarnessSpawnConfig,
+  SessionDiff,
+  SessionInfo,
+  SessionStatus,
+} from './types.ts';
 import type { Worktree, WorktreeManager } from './worktree-manager.ts';
 
 export type DaemonEventListener = (event: DaemonEvent) => void;
@@ -258,6 +265,44 @@ export class SessionManager {
     client.cancel(info.acpSessionId).catch(() => {});
     for (const { decide } of session.pending.splice(0)) decide('cancelled');
     this.setStatus(session, activeStatus(info));
+  }
+
+  /**
+   * What a Session changed since it started, and which of those paths other open Sessions of the
+   * same repository changed too.
+   */
+  async getSessionDiff(sessionId: string): Promise<SessionDiff> {
+    const { info, closing } = this.requireSession(sessionId);
+    if (closing) throw new SessionStateError('show its changes', 'closing');
+    if (info.status === 'initializing') throw new SessionStateError('show its changes', info.status);
+
+    const others = [...this.sessions.values()].filter(
+      (other) =>
+        other.info.id !== sessionId &&
+        other.info.repoPath === info.repoPath &&
+        other.info.status !== 'initializing' &&
+        !other.closing,
+    );
+    const unchecked: string[] = [];
+    const [diff, ...changes] = await Promise.all([
+      this.worktreeManager.getWorktreeDiff(info.worktreePath, info.baseCommit),
+      ...others.map(async ({ info: { id, name, worktreePath, baseCommit } }) => {
+        try {
+          return { id, name, paths: await this.worktreeManager.getChangedPaths(worktreePath, baseCommit) };
+        } catch {
+          unchecked.push(name);
+          return { id, name, paths: new Set<string>() };
+        }
+      }),
+    ]);
+
+    const conflicts = [...diff.files.map(({ path }) => path), ...diff.withheld]
+      .map((path) => ({
+        path,
+        sessions: changes.filter(({ paths }) => paths.has(path)).map(({ id, name }) => ({ id, name })),
+      }))
+      .filter(({ sessions }) => sessions.length > 0);
+    return { ...diff, conflicts, unchecked };
   }
 
   /**

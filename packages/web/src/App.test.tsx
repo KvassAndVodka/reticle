@@ -2,7 +2,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { createBrowserDaemonClient, type Checkpoint, type DaemonEvent, type SessionInfo } from './daemon-client';
+import {
+  createBrowserDaemonClient,
+  type Checkpoint,
+  type DaemonEvent,
+  type DiffFile,
+  type SessionDiff,
+  type SessionInfo,
+} from './daemon-client';
 
 function makeSession(n: number, overrides: Partial<SessionInfo> = {}): SessionInfo {
   return {
@@ -12,6 +19,7 @@ function makeSession(n: number, overrides: Partial<SessionInfo> = {}): SessionIn
     repoPath: '/tmp/repo',
     branch: `reticle/task-${n}`,
     worktreePath: `/tmp/worktrees/repo-${n}`,
+    baseCommit: 'abcdef1234567890',
     status: 'idle',
     planMode: false,
     acpSessionId: `fake-session-${n}`,
@@ -51,12 +59,15 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
   let create: () => Response | Promise<Response>;
   /** Answers DELETE /api/sessions/:id. */
   let close: (url: string) => Response;
+  /** Answers GET /api/sessions/:id/diff. */
+  let getDiff: () => Response | Promise<Response>;
   const fetchStub = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/sessions' && init?.method === 'POST') return create();
     if (url === '/api/sessions') return Response.json({ sessions: existing });
     if (init?.method === 'DELETE') return close(url);
     if (url.endsWith('/prompt')) return Response.json({}, { status: promptStatus });
     if (url.endsWith('/checkpoint')) return Response.json({}, { status: checkpointStatus });
+    if (url.endsWith('/diff')) return getDiff();
     if (url.endsWith('/interject')) return Response.json({}, { status: interjectStatus });
     return Response.json({}, { status: 404 });
   });
@@ -68,6 +79,7 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     interjectStatus = 202;
     create = () => Response.json({ session: one }, { status: 201 });
     close = () => new Response(null, { status: 204 });
+    getDiff = () => Response.json({}, { status: 404 });
     fetchStub.mockClear();
     vi.stubGlobal('fetch', fetchStub);
     vi.stubGlobal('WebSocket', StubWebSocket);
@@ -444,6 +456,314 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
       expect(promptInput()).toBeDisabled();
       expect(sendButton()).toBeDisabled();
       expect(interruptButton()).toBeNull();
+    });
+  });
+
+  describe('Changes', () => {
+    const file = (path: string, overrides: Partial<DiffFile> = {}): DiffFile => ({
+      path,
+      status: 'modified',
+      additions: 1,
+      deletions: 1,
+      binary: false,
+      hunks: [
+        {
+          header: '@@ -10,3 +10,3 @@ function login()',
+          oldStart: 10,
+          newStart: 10,
+          lines: [' before', '-const old = 1;', '+const next = 2;', ' after'],
+        },
+      ],
+      ...overrides,
+    });
+    const diffOf = (...files: DiffFile[]): SessionDiff => ({
+      baseCommit: 'abcdef1234567890',
+      files,
+      withheld: [],
+      stagedDiffers: [],
+      conflicts: [],
+      unchecked: [],
+    });
+    const HUNK = '@@ -10,3 +10,3 @@ function login()\n before\n-const old = 1;\n+const next = 2;\n after';
+    const EXPLAIN = 'Explain src/login.ts:11 — do not edit files';
+
+    const changes = () => screen.getByRole('region', { name: 'Changes' });
+    const fileCard = (path: string) => screen.getByRole('region', { name: path });
+    const line = (text: string | RegExp) => within(changes()).getByText(text);
+    const commentBox = () => screen.queryByPlaceholderText('Comment on this line...');
+    const chips = () =>
+      within(screen.queryByRole('list', { name: 'Attachments' }) ?? document.createElement('ul'))
+        .queryAllByRole('listitem')
+        .map((el) => el.querySelector('span')!.textContent);
+    const preview = () => screen.getByTestId('message-preview').textContent;
+    const loads = () => fetchStub.mock.calls.filter(([url]) => url.endsWith('/diff')).map(([url]) => url);
+
+    /** Open the Changes tab of the focused Session and wait for its diff. */
+    async function openChanges(diff: SessionDiff, ...sessions: SessionInfo[]) {
+      getDiff = () => Response.json(diff);
+      const user = await renderWith(...sessions);
+      await user.click(screen.getByRole('tab', { name: 'Changes' }));
+      await within(changes()).findByText(/changed since abcdef1/);
+      return user;
+    }
+
+    it('swaps only the output, and loads on open, at the end of a turn, and on Refresh', async () => {
+      const user = await openChanges(diffOf(file('src/login.ts')), one);
+      expect(screen.queryByTestId('session-output')).toBeNull();
+      expect(screen.getByRole('tab', { name: 'Changes' })).toHaveAttribute('aria-selected', 'true');
+      expect(fileCard('src/login.ts')).toHaveTextContent('modified');
+      expect(line('-const old = 1;')).toBeInTheDocument();
+      expect(loads()).toEqual(['/api/sessions/sess-1/diff']);
+
+      emitStatus('running');
+      emit({ type: 'session:chunk', sessionId: 'sess-1', text: 'hi' });
+      expect(loads()).toHaveLength(1);
+      getDiff = () => Response.json(diffOf(file('src/second.ts')));
+      emitStatus('idle');
+      expect(await screen.findByRole('region', { name: 'src/second.ts' })).toBeInTheDocument();
+      expect(loads()).toHaveLength(2);
+
+      getDiff = () => Response.json({ error: 'git failed' }, { status: 500 });
+      await user.click(screen.getByRole('button', { name: 'Refresh' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('git failed');
+      // The last good diff stays.
+      expect(fileCard('src/second.ts')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('tab', { name: 'Output' }));
+      expect(output()).toHaveTextContent('hi');
+      emitStatus('running');
+      emitStatus('idle');
+      expect(output()).toBeInTheDocument();
+      expect(loads()).toHaveLength(3);
+    });
+
+    it('waits for a Session that is initializing, and follows the focus', async () => {
+      getDiff = () => Response.json(diffOf());
+      const user = await renderWith(one, { ...two, status: 'initializing' });
+      await user.click(screen.getByRole('tab', { name: 'Changes' }));
+      expect(loads()).toEqual([]);
+      emitStatus('idle', two);
+      expect(await screen.findByText(/No changes since/)).toBeInTheDocument();
+      expect(loads()).toEqual(['/api/sessions/sess-2/diff']);
+      await user.keyboard('{Alt>}{ArrowDown}{/Alt}');
+      await waitFor(() => expect(loads().at(-1)).toBe('/api/sessions/sess-1/diff'));
+    });
+
+    it('shows conflicts and everything that the diff leaves out', async () => {
+      const sessions = [
+        { id: 'sess-2', name: 'Task 2' },
+        { id: 'sess-3', name: 'Task\u202e 3' },
+      ];
+      await openChanges(
+        {
+          ...diffOf(
+            file('src/login.ts'),
+            file('other.ts'),
+            file('logo.png', { binary: true, hunks: [] }),
+            file('huge.txt', { omitted: true, hunks: [], additions: 9000 }),
+          ),
+          withheld: ['.env', 'vendor/lib/'],
+          stagedDiffers: ['staged.ts'],
+          conflicts: [
+            { path: 'src/login.ts', sessions },
+            { path: '.env', sessions: sessions.slice(0, 1) },
+          ],
+          unchecked: ['Task 4'],
+        },
+        { ...one, worktreePath: "/tmp/it's here" },
+      );
+      expect(fileCard('src/login.ts')).toHaveTextContent('Also changed by Task 2, Task\\u{202e} 3');
+      expect(fileCard('other.ts')).not.toHaveTextContent('Also changed');
+      expect(line('.env: also changed by Task 2')).toBeInTheDocument();
+      expect(line('vendor/lib/')).toBeInTheDocument();
+      expect(line('staged.ts').closest('div')).toHaveTextContent('staged version is not what is on disk');
+      expect(line(/Could not check for conflicts with Task 4/)).toBeInTheDocument();
+      expect(fileCard('logo.png')).toHaveTextContent('Binary file');
+      expect(fileCard('huge.txt')).toHaveTextContent('+9000');
+      expect(fileCard('huge.txt')).not.toHaveTextContent('modified');
+      expect(line(`git -C '/tmp/it'\\''s here' diff abcdef1234567890`)).toBeInTheDocument();
+    });
+
+    it('shows paths and lines as plain text, with hidden characters escaped', async () => {
+      const lines = ['+<img src=x onerror=alert(1)>', '+a\u202eb', '\\ No newline at end of file'];
+      await openChanges(
+        diffOf(file('a\u200b.ts', { hunks: [{ header: '@@ -0,0 +1,2 @@', oldStart: 0, newStart: 1, lines }] })),
+        one,
+      );
+      expect(fileCard('a\\u{200b}.ts').querySelector('img')).toBeNull();
+      expect(line(lines[0])).toBeInTheDocument();
+      expect(line('+a\\u{202e}b')).toBeInTheDocument();
+      expect(line('\\ No newline at end of file')).toBeInTheDocument();
+    });
+
+    it('collapses a file above 500 lines, and caps an attachment at 80 lines around the click', async () => {
+      const lines = Array.from({ length: 501 }, (_, i) => `+line ${i + 1}`);
+      const long = file('long.ts', { hunks: [{ header: '@@ -0,0 +1,501 @@', oldStart: 0, newStart: 1, lines }] });
+      const user = await openChanges(diffOf(long), one);
+      expect(within(changes()).queryByText('+line 1')).toBeNull();
+      await user.click(screen.getByRole('button', { name: 'Show 501 lines' }));
+
+      await user.click(line('+line 200'));
+      const sent = preview()!.split('\n');
+      expect(sent.slice(0, 5)).toEqual([
+        'Explain long.ts:200 — do not edit files',
+        '',
+        'long.ts:200',
+        '```diff',
+        '@@ -0,0 +160,80 @@',
+      ]);
+      expect(sent.slice(5)).toEqual([...lines.slice(159, 239), '```']);
+
+      await user.click(line('@@ -0,0 +1,501 @@'));
+      expect(chips()).toEqual(['long.ts:200', 'long.ts:1-80']);
+      await user.click(screen.getByRole('button', { name: 'Collapse' }));
+      expect(within(changes()).queryByText('+line 1')).toBeNull();
+    });
+
+    it('attaches a clicked line and sends exactly what the preview shows', async () => {
+      const user = await openChanges(diffOf(file('src/login.ts')), one);
+      await user.click(line('+const next = 2;'));
+      expect(promptInput()).toHaveValue(EXPLAIN);
+      expect(promptInput()).toHaveFocus();
+      expect(chips()).toEqual(['src/login.ts:11']);
+
+      await user.keyboard(' please');
+      const message = `${EXPLAIN} please\n\nsrc/login.ts:11\n\`\`\`diff\n${HUNK}\n\`\`\``;
+      expect(preview()).toBe(message);
+      await user.keyboard('{Enter}');
+      expect(bodiesOf('prompt')).toEqual([{ text: message }]);
+      await waitFor(() => expect(promptInput()).toHaveValue(''));
+      expect(chips()).toEqual([]);
+    });
+
+    it('keeps the draft and the attachments when the daemon refuses them', async () => {
+      promptStatus = 409;
+      const user = await openChanges(diffOf(file('src/login.ts')), one);
+      await user.click(line('+const next = 2;'));
+      await user.keyboard('{Enter}');
+      expect(await screen.findByRole('alert')).toHaveTextContent('409');
+      expect(promptInput()).toHaveValue(EXPLAIN);
+      expect(chips()).toEqual(['src/login.ts:11']);
+    });
+
+    it('replaces only text that it put in the prompt box itself', async () => {
+      const user = await openChanges(diffOf(file('src/login.ts')), one);
+      await user.click(line('+const next = 2;'));
+      await user.click(line('-const old = 1;'));
+      expect(promptInput()).toHaveValue('Explain src/login.ts:11 (old) — do not edit files');
+      await user.click(line('-const old = 1;'));
+      expect(chips()).toEqual(['src/login.ts:11', 'src/login.ts:11 (old)']);
+
+      await user.click(screen.getByRole('button', { name: 'Remove src/login.ts:11' }));
+      await user.click(screen.getByRole('button', { name: 'Remove src/login.ts:11 (old)' }));
+      expect(chips()).toEqual([]);
+      expect(promptInput()).toHaveValue('');
+      expect(promptInput()).toHaveFocus();
+
+      await user.keyboard('my own words');
+      await user.click(line(/^@@/));
+      expect(promptInput()).toHaveValue('my own words');
+      expect(chips()).toEqual(['src/login.ts:10-12']);
+    });
+
+    it('uses a fence that no hunk can close', async () => {
+      const lines = ['+````', '+```js'];
+      const hunks = [{ header: '@@ -0,0 +1,2 @@', oldStart: 0, newStart: 1, lines }];
+      const user = await openChanges(diffOf(file('README.md', { hunks })), one);
+      await user.click(line('+````'));
+      expect(preview()).toContain('\n`````diff\n@@ -0,0 +1,2 @@\n+````\n+```js\n`````');
+    });
+
+    it('sends review comments as an Interjection while the Session runs', async () => {
+      const user = await openChanges(diffOf(file('src/login.ts')), { ...one, status: 'running' });
+      await user.click(screen.getByRole('button', { name: 'Comment on line 11' }));
+      expect(commentBox()).toHaveFocus();
+      await user.keyboard('half{Escape}');
+      expect(commentBox()).toBeNull();
+      expect(bodiesOf('interject')).toEqual([]);
+      expect(line('+const next = 2;')).toHaveFocus();
+      expect(chips()).toEqual([]);
+
+      await user.keyboard('c');
+      await user.keyboard('rename this{Enter}');
+      expect(commentBox()).toBeNull();
+      expect(chips()).toEqual(['src/login.ts:11 — rename this']);
+      expect(promptInput()).toHaveValue('Address these review comments');
+      // The focus stays in the diff, to go on with the review.
+      expect(line('+const next = 2;')).toHaveFocus();
+
+      await user.click(screen.getByRole('button', { name: 'Interject' }));
+      const block = `src/login.ts:11\nComment: rename this\n\`\`\`diff\n${HUNK}\n\`\`\``;
+      expect(bodiesOf('interject')).toEqual([{ text: `Address these review comments\n\n${block}` }]);
+      await waitFor(() => expect(promptInput()).toHaveValue(''));
+      expect(chips()).toEqual([]);
+    });
+
+    it('works with the keyboard alone, and a held Enter does not send', async () => {
+      const user = await openChanges(diffOf(file('src/login.ts')), one);
+      act(() => line(/^@@/).focus());
+      await user.keyboard('{ArrowDown}{ArrowDown}{ArrowDown}');
+      expect(line('+const next = 2;')).toHaveFocus();
+      await user.keyboard('{ArrowUp}{ArrowDown}{Enter>3/}');
+      expect(promptInput()).toHaveFocus();
+      expect(promptInput()).toHaveValue(EXPLAIN);
+      expect(bodiesOf('prompt')).toEqual([]);
+    });
+
+    it('does not move the diff under an open comment', async () => {
+      const user = await openChanges(diffOf(file('src/login.ts')), one);
+      act(() => line('+const next = 2;').focus());
+      await user.keyboard('c');
+      await user.keyboard('typing');
+      getDiff = () => Response.json(diffOf(file('src/second.ts')));
+      emitStatus('running');
+      emitStatus('idle');
+      expect(await screen.findByText(/Newer changes appear/)).toBeInTheDocument();
+      expect(commentBox()).toHaveValue('typing');
+      await user.keyboard('{Enter}');
+      expect(fileCard('src/second.ts')).toBeInTheDocument();
+      expect(chips()).toEqual(['src/login.ts:11 — typing']);
+    });
+
+    it('keeps attachments apart for each Session', async () => {
+      const user = await openChanges(diffOf(file('src/login.ts')), one, two);
+      await user.click(line('+const next = 2;'));
+      await user.keyboard('{Alt>}{ArrowUp}{/Alt}');
+      expect(focusedName()).toBe('Task 1');
+      expect(chips()).toEqual([]);
+      expect(promptInput()).toHaveValue('');
+      await user.keyboard('{Alt>}{ArrowUp}{/Alt}');
+      expect(chips()).toEqual(['src/login.ts:11']);
+    });
+
+    it('keeps a permission request on screen', async () => {
+      const checkpoint: Checkpoint = { id: 'cp-1', kind: 'permission', title: 'Run a command' };
+      await openChanges(diffOf(file('src/login.ts')), { ...one, status: 'waiting', checkpoint });
+      expect(screen.getByRole('region', { name: 'Permission request' })).toBeInTheDocument();
+      expect(changes()).toBeInTheDocument();
+    });
+
+    it('keeps a Plan on screen, and attaches and sends nothing with feedback on it', async () => {
+      const user = await openChanges(diffOf(file('src/login.ts')), one);
+      await user.click(line('+const next = 2;'));
+      const checkpoint: Checkpoint = { id: 'cp-1', kind: 'plan', plan: '# Plan' };
+      emit({ type: 'session:status', session: { ...one, status: 'waiting', checkpoint } });
+      expect(screen.getByRole('region', { name: 'Plan' })).toBeInTheDocument();
+
+      await user.click(line('-const old = 1;'));
+      act(() => line('-const old = 1;').focus());
+      await user.keyboard('c{Enter}');
+      expect(commentBox()).toBeNull();
+      expect(screen.getByRole('button', { name: 'Comment on line 11' })).toBeDisabled();
+      expect(chips()).toEqual(['src/login.ts:11']);
+      expect(screen.queryByTestId('message-preview')).toBeNull();
+
+      const feedback = screen.getByLabelText('Feedback on the Plan');
+      await user.clear(feedback);
+      await user.type(feedback, 'smaller{Enter}');
+      expect(bodiesOf('checkpoint')).toEqual([{ checkpointId: 'cp-1', decision: 'revise', feedback: 'smaller' }]);
+      await waitFor(() => expect(feedback).toHaveValue(''));
+      expect(chips()).toEqual(['src/login.ts:11']);
     });
   });
 

@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState, type FormEvent } from 'react';
 import './App.css';
 import {
   DaemonRequestError,
@@ -7,8 +7,10 @@ import {
   type SessionInfo,
   type SessionStatus,
 } from './daemon-client';
+import { DiffView, type Attachment } from './DiffView';
 import { PermissionView } from './PermissionView';
 import { PlanView } from './PlanView';
+import { visible } from './visible';
 
 export interface AppProps {
   client: DaemonClient;
@@ -34,6 +36,12 @@ interface SessionView {
   output: string;
   error: string | null;
   draft: string;
+  /** The last text that an attachment put in `draft`. While they are equal, the user wrote nothing. */
+  prefill: string;
+  /** Sent with the next prompt or Interjection. */
+  attachments: Attachment[];
+  /** Counts the times this Session went idle. */
+  turnsEnded: number;
   /** The Checkpoint already decided here, so a repeated key cannot decide it twice. */
   decidedId: string | null;
   /** The daemon refused to close because work would be lost; ask before forcing. */
@@ -58,7 +66,9 @@ type Action =
   | { type: 'focusStep'; step: 1 | -1 }
   | { type: 'draft'; sessionId: string; draft: string }
   | { type: 'promptSending'; sessionId: string }
-  | { type: 'promptSent'; sessionId: string; text: string }
+  | { type: 'promptSent'; sessionId: string; draft: string; attachments: Attachment[] }
+  | { type: 'attach'; sessionId: string; attachment: Attachment }
+  | { type: 'detach'; sessionId: string; attachment: Attachment }
   | { type: 'decided'; sessionId: string; checkpointId: string | null }
   | { type: 'confirmForceClose'; sessionId: string; confirm: boolean };
 
@@ -78,7 +88,17 @@ function addSessions(state: State, infos: SessionInfo[]): State {
   const known = new Set([...state.closedIds, ...state.sessions.map(({ info }) => info.id)]);
   const added = infos
     .filter(({ id }) => !known.has(id))
-    .map((info) => ({ info, output: '', error: null, draft: '', decidedId: null, confirmForceClose: false }));
+    .map((info) => ({
+      info,
+      output: '',
+      error: null,
+      draft: '',
+      prefill: '',
+      attachments: [],
+      turnsEnded: 0,
+      decidedId: null,
+      confirmForceClose: false,
+    }));
   const sessions = [...state.sessions, ...added].sort(
     (a, b) => Date.parse(a.info.createdAt) - Date.parse(b.info.createdAt),
   );
@@ -93,8 +113,9 @@ function reducer(state: State, action: Action): State {
       return addSessions(state, action.sessions);
 
     case 'session:status':
-      return patch(addSessions(state, [action.session]), action.session.id, () => ({
+      return patch(addSessions(state, [action.session]), action.session.id, ({ info, turnsEnded }) => ({
         info: action.session,
+        turnsEnded: turnsEnded + (action.session.status === 'idle' && info.status !== 'idle' ? 1 : 0),
       }));
 
     case 'created': {
@@ -146,8 +167,36 @@ function reducer(state: State, action: Action): State {
       return patch(state, action.sessionId, () => ({ error: null }));
 
     case 'promptSent':
-      // Keep anything typed while the request was in flight.
-      return patch(state, action.sessionId, ({ draft }) => (draft === action.text ? { draft: '' } : {}));
+      // Keep anything typed or attached while the request was in flight.
+      return patch(state, action.sessionId, ({ draft, attachments }) => ({
+        draft: draft === action.draft ? '' : draft,
+        attachments: attachments.filter((each) => !action.attachments.includes(each)),
+      }));
+
+    case 'attach':
+      return patch(state, action.sessionId, ({ draft, prefill, attachments }) => {
+        const { attachment } = action;
+        const { path, lines, hunk, comment } = attachment;
+        const isDuplicate = attachments.some(
+          (each) =>
+            each.path === path && each.lines === lines && each.hunk === hunk && each.comment === comment,
+        );
+        const text =
+          comment === undefined
+            ? `Explain ${visible(path)}:${lines} — do not edit files`
+            : 'Address these review comments';
+        return {
+          attachments: isDuplicate ? attachments : [...attachments, attachment],
+          ...((draft.trim() === '' || draft === prefill) && { draft: text, prefill: text }),
+        };
+      });
+
+    case 'detach':
+      return patch(state, action.sessionId, ({ draft, prefill, attachments }) => {
+        const left = attachments.filter((each) => each !== action.attachment);
+        // Text that the user did not write makes no sense without an attachment.
+        return { attachments: left, draft: left.length === 0 && draft === prefill ? '' : draft };
+      });
 
     case 'decided':
       return patch(state, action.sessionId, () => ({ decidedId: action.checkpointId }));
@@ -161,8 +210,25 @@ function errorText(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
 
+/** The exact text that goes to the Harness. Without attachments, that is the draft as typed. */
+function composeMessage(draft: string, attachments: Attachment[]): string {
+  const runs = attachments.flatMap(({ hunk }) => hunk.match(/`+/g) ?? []);
+  // Longer than any run of backticks in a hunk, so that no hunk can end its own block.
+  const fence = '`'.repeat(Math.max(3, ...runs.map((run) => run.length + 1)));
+  const blocks = attachments.map(({ path, lines, hunk, comment }) =>
+    [
+      `${path}:${lines}`,
+      ...(comment === undefined ? [] : [`Comment: ${comment}`]),
+      `${fence}diff\n${hunk}\n${fence}`,
+    ].join('\n'),
+  );
+  return [draft, ...blocks].join('\n\n');
+}
+
 export function App({ client }: AppProps) {
   const [state, dispatch] = useReducer(reducer, initialState);
+  /** Only the user changes this. It stays the same when the focus moves to another Session. */
+  const [tab, setTab] = useState<'Output' | 'Changes'>('Output');
   const [newName, setNewName] = useState('');
   const [skipPlan, setSkipPlan] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -188,6 +254,18 @@ export function App({ client }: AppProps) {
     focused?.draft.trim() !== '' &&
     // A Plan takes one answer; anything else can always be interrupted.
     (checkpoint?.kind !== 'plan' || undecided);
+  // At a Plan, the prompt box takes feedback on the Plan instead.
+  const canAttach = canType && checkpoint?.kind !== 'plan';
+
+  const handleAttach = useCallback(
+    (attachment: Attachment) => {
+      if (focusedId === null) return;
+      dispatch({ type: 'attach', sessionId: focusedId, attachment });
+      // After a comment, the user goes on with the review.
+      if (attachment.comment === undefined) promptRef.current?.focus();
+    },
+    [focusedId],
+  );
 
   useEffect(() => {
     let active = true;
@@ -295,7 +373,7 @@ export function App({ client }: AppProps) {
         await client.resolveCheckpoint(sessionId, { checkpointId, decision });
       } else {
         await client.resolveCheckpoint(sessionId, { checkpointId, decision, feedback });
-        dispatch({ type: 'promptSent', sessionId, text: feedback });
+        dispatch({ type: 'promptSent', sessionId, draft: feedback, attachments: [] });
       }
     } catch (err) {
       dispatch({ type: 'decided', sessionId, checkpointId: null });
@@ -310,11 +388,12 @@ export function App({ client }: AppProps) {
   /** Stop the focused Session's turn. With `text`, that is its next prompt. */
   async function interject(text?: string) {
     if (!focused) return;
+    const { draft, attachments } = focused;
     const sessionId = focused.info.id;
     dispatch({ type: 'promptSending', sessionId });
     try {
       await client.interject(sessionId, text);
-      if (text !== undefined) dispatch({ type: 'promptSent', sessionId, text });
+      if (text !== undefined) dispatch({ type: 'promptSent', sessionId, draft, attachments });
     } catch (err) {
       dispatch({ type: 'session:error', sessionId, message: errorText(err, 'Failed to interject') });
     }
@@ -324,13 +403,14 @@ export function App({ client }: AppProps) {
     e.preventDefault();
     if (!focused || !canSend) return;
     if (checkpoint?.kind === 'plan') return decide('revise');
-    if (isActive) return interject(focused.draft);
+    const { draft, attachments } = focused;
+    const text = composeMessage(draft, attachments);
+    if (isActive) return interject(text);
     const sessionId = focused.info.id;
-    const text = focused.draft;
     dispatch({ type: 'promptSending', sessionId });
     try {
       await client.sendPrompt(sessionId, text);
-      dispatch({ type: 'promptSent', sessionId, text });
+      dispatch({ type: 'promptSent', sessionId, draft, attachments });
     } catch (err) {
       dispatch({ type: 'session:error', sessionId, message: errorText(err, 'Failed to send prompt') });
     }
@@ -429,9 +509,37 @@ export function App({ client }: AppProps) {
                 {statusLabel(focused.info)}
               </span>
             </header>
-            <pre data-testid="session-output" className="output">
-              {focused.output}
-            </pre>
+            <div className="tabs" role="tablist" aria-label="Session view">
+              {(['Output', 'Changes'] as const).map((name) => (
+                <button
+                  key={name}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === name}
+                  onClick={() => setTab(name)}
+                >
+                  {name}
+                </button>
+              ))}
+            </div>
+            {/* Only this pane changes with the tab: a Checkpoint must stay on screen, because Alt+A
+                approves it. */}
+            {tab === 'Output' ? (
+              <pre data-testid="session-output" className="output">
+                {focused.output}
+              </pre>
+            ) : (
+              <DiffView
+                key={focused.info.id}
+                client={client}
+                sessionId={focused.info.id}
+                worktreePath={focused.info.worktreePath}
+                isReady={focused.info.status !== 'initializing'}
+                turnsEnded={focused.turnsEnded}
+                canAttach={canAttach}
+                onAttach={handleAttach}
+              />
+            )}
             {/* Keyed, so that a revised Plan starts scrolled to its top. */}
             {checkpoint?.kind === 'plan' && <PlanView key={checkpoint.id} plan={checkpoint.plan} />}
             {checkpoint?.kind === 'permission' && <PermissionView key={checkpoint.id} checkpoint={checkpoint} />}
@@ -439,6 +547,44 @@ export function App({ client }: AppProps) {
               <p role="alert" className="error">
                 {focused.error}
               </p>
+            )}
+            {focused.attachments.length > 0 && (
+              <div className="attachments">
+                <ul aria-label="Attachments">
+                  {focused.attachments.map((attachment, index) => {
+                    const { path, lines, comment } = attachment;
+                    const label = `${visible(path)}:${lines}`;
+                    return (
+                      <li key={index}>
+                        <span>
+                          {label}
+                          {comment !== undefined && ` — ${visible(comment)}`}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${label}`}
+                          onClick={() => {
+                            promptRef.current?.focus();
+                            dispatch({ type: 'detach', sessionId: focused.info.id, attachment });
+                          }}
+                        >
+                          ×
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {checkpoint?.kind === 'plan' ? (
+                  <p className="meta">Not sent with feedback on the Plan. Kept for the next prompt.</p>
+                ) : (
+                  <details>
+                    <summary>Preview message</summary>
+                    <pre data-testid="message-preview">
+                      {visible(composeMessage(focused.draft, focused.attachments))}
+                    </pre>
+                  </details>
+                )}
+              </div>
             )}
             {/* Not keyed by Session: the input keeps DOM focus when the user switches. */}
             <form className="prompt" onSubmit={handleSubmitPrompt}>
@@ -457,6 +603,10 @@ export function App({ client }: AppProps) {
                 onChange={(e) =>
                   dispatch({ type: 'draft', sessionId: focused.info.id, draft: e.target.value })
                 }
+                onKeyDown={(e) => {
+                  // Enter on a diff line moves the focus here; holding it must not send the prompt.
+                  if (e.key === 'Enter' && e.repeat) e.preventDefault();
+                }}
               />
               <button type="submit" disabled={!canSend}>
                 {checkpoint?.kind === 'plan' ? 'Request changes' : isActive ? 'Interject' : 'Send'}

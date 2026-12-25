@@ -20,6 +20,8 @@ export interface SessionInfo {
   repoPath: string;
   branch: string;
   worktreePath: string;
+  /** The commit the worktree started from. The Session's diff is relative to it. */
+  baseCommit: string;
   status: SessionStatus;
   /** The Harness is in plan mode: it proposes a Plan before it changes files. */
   planMode: boolean;
@@ -29,6 +31,46 @@ export interface SessionInfo {
   interrupting?: boolean;
   acpSessionId?: string;
   createdAt: string;
+}
+
+export interface DiffHunk {
+  /** The whole `@@ ... @@` line. */
+  header: string;
+  oldStart: number;
+  newStart: number;
+  /** Each line keeps its `+`, `-` or space prefix. `\ No newline at end of file` is a line too. */
+  lines: string[];
+}
+
+export interface DiffFile {
+  path: string;
+  /** Not known for an omitted file, which is always `modified`. */
+  status: 'added' | 'modified' | 'deleted';
+  additions: number;
+  deletions: number;
+  /** Also set for a file above git's `core.bigFileThreshold`. */
+  binary: boolean;
+  /** The diff was too large to include this file's hunks. */
+  omitted?: boolean;
+  hunks: DiffHunk[];
+}
+
+export interface DiffConflict {
+  path: string;
+  /** The other Sessions that changed this path. */
+  sessions: Array<{ id: string; name: string }>;
+}
+
+export interface SessionDiff {
+  baseCommit: string;
+  files: DiffFile[];
+  /** Changed paths whose contents are never sent: `.env*` files and nested repositories. */
+  withheld: string[];
+  /** Paths whose staged version is not what is on disk. `files` shows what is on disk. */
+  stagedDiffers: string[];
+  conflicts: DiffConflict[];
+  /** Names of Sessions that could not be checked for conflicts. */
+  unchecked: string[];
 }
 
 export type DaemonEvent =
@@ -51,6 +93,8 @@ export interface DaemonClient {
   resolveCheckpoint(sessionId: string, body: CheckpointResolution): Promise<void>;
   /** Stop the current turn. With `text`, send it as the next prompt; without it, go idle. */
   interject(sessionId: string, text?: string): Promise<void>;
+  /** What the Session changed since it started. */
+  getSessionDiff(sessionId: string): Promise<SessionDiff>;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
 
@@ -122,6 +166,11 @@ export function createBrowserDaemonClient(baseUrl = ''): DaemonClient {
         body: JSON.stringify({ text }),
       });
       if (!res.ok) throw await responseError(res, 'Failed to interject');
+    },
+    async getSessionDiff(sessionId) {
+      const res = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/diff`);
+      if (!res.ok) throw await responseError(res, 'Failed to load changes');
+      return (await res.json()) as SessionDiff;
     },
     subscribe(listener) {
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';

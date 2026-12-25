@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { createDaemonServer, type DaemonServerOptions } from '../src/server.ts';
 import { SessionManager } from '../src/session-state.ts';
-import type { DaemonEvent, SessionInfo } from '../src/types.ts';
+import type { DaemonEvent, SessionDiff, SessionInfo } from '../src/types.ts';
 import { DirtyWorktreeError, WorktreeManager } from '../src/worktree-manager.ts';
 import { createTempDir, createTempRepo, createUnbornRepo, git } from './git-repo.ts';
 
@@ -757,6 +757,92 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     it('returns 404 for an unknown Session', async () => {
       const { baseUrl } = await startDaemon();
       expect((await interject(baseUrl, 'missing')).status).toBe(404);
+    });
+  });
+
+  describe('diff review', () => {
+    const getDiff = (baseUrl: string, sessionId: string) => fetch(`${baseUrl}/api/sessions/${sessionId}/diff`);
+    const diffOf = async (baseUrl: string, { id }: SessionInfo) => {
+      const res = await getDiff(baseUrl, id);
+      expect(res.status).toBe(200);
+      return (await res.json()) as SessionDiff;
+    };
+
+    it('shows what the Harness changed since the Session started', async () => {
+      const { baseUrl, repo } = await startDaemon();
+      const session = await createSession(baseUrl, { skipPlan: true });
+      expect(session.baseCommit).toBe(git(repo, 'rev-parse', 'HEAD'));
+      const empty = { files: [], withheld: [], stagedDiffers: [], conflicts: [], unchecked: [] };
+      expect(await diffOf(baseUrl, session)).toEqual({ baseCommit: session.baseCommit, ...empty });
+
+      await runPrompt(baseUrl, session.id, 'write notes.txt hi\n');
+      git(session.worktreePath, 'add', '.');
+      git(session.worktreePath, 'commit', '-m', 'work');
+      expect((await diffOf(baseUrl, session)).files).toMatchObject([
+        { path: 'notes.txt', status: 'added', hunks: [{ lines: ['+hi'] }] },
+      ]);
+    });
+
+    it('names other Sessions that changed the same path, idle and errored ones included', async () => {
+      const { baseUrl, sessionManager } = await startDaemon();
+      const start = (name: string, repoPath?: string) =>
+        createSession(baseUrl, { name, repoPath, skipPlan: true });
+      const [one, idle, errored] = await Promise.all([start('One'), start('Idle'), start('Errored')]);
+      const elsewhere = await start('Elsewhere', createTempRepo());
+
+      for (const session of [one, idle, errored, elsewhere]) {
+        await runPrompt(baseUrl, session.id, `write README.md ${session.name}`);
+      }
+      await runPrompt(baseUrl, one.id, 'write only-one.txt x');
+      await runPrompt(baseUrl, idle.id, 'write only-idle.txt x');
+      for (const session of [one, idle]) await runPrompt(baseUrl, session.id, 'write .envrc SECRET');
+      await postJson(`${baseUrl}/api/sessions/${errored.id}/prompt`, { text: 'crash' });
+      await vi.waitFor(() =>
+        expect(sessionManager.listSessions().find(({ id }) => id === errored.id)!.status).toBe('errored'),
+      );
+
+      const nameOf = ({ id, name }: SessionInfo) => ({ id, name });
+      const diff = await diffOf(baseUrl, one);
+      expect(diff.files.map((file) => file.path)).toEqual(['README.md', 'only-one.txt']);
+      expect(diff.conflicts.map(({ path }) => path)).toEqual(['README.md', '.envrc']);
+      expect(diff.conflicts[0].sessions).toHaveLength(2);
+      expect(diff.conflicts[0].sessions).toEqual(expect.arrayContaining([nameOf(idle), nameOf(errored)]));
+      expect(diff.conflicts[1].sessions).toEqual([nameOf(idle)]);
+      expect(diff.unchecked).toEqual([]);
+      expect(JSON.stringify(diff)).not.toContain('SECRET');
+      // An errored Session still shows its own changes.
+      expect((await diffOf(baseUrl, errored)).conflicts[0].sessions).toHaveLength(2);
+      expect((await diffOf(baseUrl, elsewhere)).conflicts).toEqual([]);
+    });
+
+    it('says which Sessions it could not check', async () => {
+      const { baseUrl } = await startDaemon();
+      const [one, missing, broken] = await Promise.all(
+        ['One', 'Missing', 'Broken'].map((name) => createSession(baseUrl, { name, skipPlan: true })),
+      );
+      fs.rmSync(missing.worktreePath, { recursive: true });
+      fs.rmSync(path.join(broken.worktreePath, '.git'));
+
+      const diff = await diffOf(baseUrl, one);
+      expect(diff.unchecked.sort()).toEqual(['Broken', 'Missing']);
+      expect(diff.conflicts).toEqual([]);
+      const res = await getDiff(baseUrl, missing.id);
+      expect(res.status).toBe(500);
+      expect(await errorOf(res)).toContain('git');
+    });
+
+    it('returns 404 for an unknown Session and 409 while it is initializing', async () => {
+      const { baseUrl, sessionManager } = await startDaemon();
+      expect((await getDiff(baseUrl, 'missing')).status).toBe(404);
+      const duringStartup = new Promise<Response>((resolve) => {
+        sessionManager.onEvent((event) => {
+          if (event.type === 'session:status' && event.session.status === 'initializing') {
+            resolve(getDiff(baseUrl, event.session.id));
+          }
+        });
+      });
+      await createSession(baseUrl);
+      expect((await duringStartup).status).toBe(409);
     });
   });
 
