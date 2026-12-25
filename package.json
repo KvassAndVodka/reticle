@@ -1,0 +1,17 @@
+{
+  "name": "reticle",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/daemon",
+    "packages/web"
+  ],
+  "scripts": {
+    "dev:daemon": "npm -w @reticle/daemon run dev",
+    "dev:web": "npm -w @reticle/web run dev",
+    "test": "npm -w @reticle/daemon run test && npm -w @reticle/web run test",
+    "test:daemon": "npm -w @reticle/daemon run test",
+    "test:web": "npm -w @reticle/web run test",
+    "typecheck": "npm -w @reticle/daemon run typecheck && npm -w @reticle/web run typecheck"
+  }
+}

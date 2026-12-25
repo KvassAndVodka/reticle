@@ -1,0 +1,235 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { Duplex } from 'node:stream';
+import { WebSocketServer, WebSocket } from 'ws';
+import { SessionNotFoundError, SessionStateError, type SessionManager } from './session-state.ts';
+import type { HarnessSpawnConfig, SessionInfo } from './types.ts';
+
+export interface DaemonServerOptions {
+  host?: string;
+  port?: number;
+  authToken?: string;
+  /** Working directory for Sessions created without a `cwd`. */
+  defaultCwd?: string;
+  sessionManager: SessionManager;
+  defaultHarness: {
+    name: string;
+    spawn: HarnessSpawnConfig;
+  };
+}
+
+const LOCAL_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+
+class BadRequestError extends Error {}
+
+function isLocalHost(host: string): boolean {
+  return LOCAL_HOSTS.has(host);
+}
+
+function isLocalUrl(value: string): boolean {
+  try {
+    return isLocalHost(new URL(value).hostname.replace(/^\[|\]$/g, ''));
+  } catch {
+    return false;
+  }
+}
+
+/** Without auth, keep other websites out: DNS rebinding (Host) and cross-origin calls (Origin). */
+function isLocalRequest(req: http.IncomingMessage): boolean {
+  const { host, origin } = req.headers;
+  return isLocalUrl(`http://${host}`) && (origin === undefined || isLocalUrl(origin));
+}
+
+function parseRequestUrl(req: http.IncomingMessage): URL | null {
+  try {
+    return new URL(req.url ?? '/', 'http://localhost');
+  } catch {
+    return null;
+  }
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
+function rejectUpgrade(socket: Duplex, status: number): void {
+  socket.on('error', () => {});
+  socket.once('finish', () => socket.destroy());
+  socket.end(`HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\n\r\n`);
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : 'Internal server error';
+}
+
+function errorStatus(err: unknown): number {
+  if (err instanceof BadRequestError) return 400;
+  if (err instanceof SessionNotFoundError) return 404;
+  if (err instanceof SessionStateError) return 409;
+  return 500;
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new BadRequestError('Request body must be valid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new BadRequestError('Request body must be a JSON object');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+export function createDaemonServer(options: DaemonServerOptions) {
+  const host = options.host ?? '127.0.0.1';
+  const port = options.port ?? 0;
+  const requireAuth = !isLocalHost(host);
+
+  if (requireAuth && !options.authToken) {
+    throw new Error(`Refusing to bind to non-localhost "${host}" without authToken`);
+  }
+
+  const isAuthorizedHttp = (req: http.IncomingMessage): boolean => {
+    if (!requireAuth) return true;
+    return req.headers.authorization === `Bearer ${options.authToken}`;
+  };
+
+  const isAuthorizedWs = (req: http.IncomingMessage, url: URL): boolean =>
+    isAuthorizedHttp(req) || url.searchParams.get('token') === options.authToken;
+
+  const wss = new WebSocketServer({ noServer: true });
+  const clients = new Set<WebSocket>();
+
+  wss.on('connection', (socket) => {
+    clients.add(socket);
+    socket.on('close', () => clients.delete(socket));
+    // An invalid frame emits 'error', which crashes the process if unhandled. 'close' follows.
+    socket.on('error', () => {});
+  });
+
+  const unsubscribe = options.sessionManager.onEvent((event) => {
+    const payload = JSON.stringify(event);
+    for (const client of clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(payload);
+      }
+    }
+  });
+
+  const server = http.createServer(async (req, res) => {
+    const url = parseRequestUrl(req);
+    if (!url) {
+      sendJson(res, 400, { error: 'Malformed URL' });
+      return;
+    }
+    if (!requireAuth && !isLocalRequest(req)) {
+      sendJson(res, 403, { error: 'Forbidden' });
+      return;
+    }
+    if (!isAuthorizedHttp(req)) {
+      sendJson(res, 401, { error: 'Unauthorized' });
+      return;
+    }
+
+    const method = req.method ?? 'GET';
+
+    try {
+      if (method === 'GET' && url.pathname === '/api/health') {
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === 'GET' && url.pathname === '/api/sessions') {
+        sendJson(res, 200, { sessions: options.sessionManager.listSessions() });
+        return;
+      }
+
+      if (method === 'POST' && url.pathname === '/api/sessions') {
+        const body = await readJsonBody(req);
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : (options.defaultCwd ?? process.cwd());
+
+        let session: SessionInfo;
+        try {
+          session = await options.sessionManager.createSession({
+            harness: options.defaultHarness.name,
+            cwd,
+            spawn: options.defaultHarness.spawn,
+          });
+        } catch (err) {
+          sendJson(res, 502, { error: errorMessage(err) });
+          return;
+        }
+        sendJson(res, 201, { session });
+        return;
+      }
+
+      const promptMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/prompt$/);
+      if (method === 'POST' && promptMatch) {
+        const body = await readJsonBody(req);
+        const text = typeof body.text === 'string' ? body.text : '';
+        if (!text.trim()) {
+          sendJson(res, 400, { error: 'Prompt text must be non-empty' });
+          return;
+        }
+        options.sessionManager.sendPrompt(promptMatch[1], text);
+        sendJson(res, 202, { ok: true });
+        return;
+      }
+
+      sendJson(res, 404, { error: 'Not found' });
+    } catch (err) {
+      sendJson(res, errorStatus(err), { error: errorMessage(err) });
+    }
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    const url = parseRequestUrl(req);
+    if (!url) return rejectUpgrade(socket, 400);
+    if (!requireAuth && !isLocalRequest(req)) return rejectUpgrade(socket, 403);
+    if (url.pathname !== '/ws' || !isAuthorizedWs(req, url)) return rejectUpgrade(socket, 401);
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  return {
+    async start(): Promise<AddressInfo> {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+          server.off('error', reject);
+          resolve();
+        });
+      });
+      return server.address() as AddressInfo;
+    },
+    async stop(): Promise<void> {
+      unsubscribe();
+      const wssClosed = new Promise<void>((resolve) => wss.close(() => resolve()));
+      for (const client of clients) client.terminate();
+      await options.sessionManager.closeAll();
+      await wssClosed;
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+        // A stalled request must not block shutdown.
+        server.closeAllConnections();
+      });
+    },
+    address(): AddressInfo | null {
+      const addr = server.address();
+      return addr && typeof addr === 'object' ? addr : null;
+    },
+  };
+}
