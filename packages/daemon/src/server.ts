@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import { EnvConflictError, EnvRequestError, type EnvManager } from './env-manager.ts';
@@ -25,9 +27,39 @@ export interface DaemonServerOptions {
     name: string;
     spawn: HarnessSpawnConfig;
   };
+  /** The built web UI. Without it, the daemon serves only the API. */
+  webDistDir?: string;
 }
 
 const LOCAL_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json',
+  '.woff2': 'font/woff2',
+  '.map': 'application/json',
+};
+
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  // Pele diagrams carry inline styles.
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self' data:",
+  // Also allows the WebSocket on the same origin.
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  // Another site must not frame a Checkpoint and trick the user into approving it.
+  "frame-ancestors 'none'",
+].join('; ');
 
 class BadRequestError extends Error {}
 
@@ -55,6 +87,36 @@ function parseRequestUrl(req: http.IncomingMessage): URL | null {
   } catch {
     return null;
   }
+}
+
+/** URL path -> file. Requests only look paths up here, so none can reach a file outside `dir`. */
+function scanStaticFiles(dir: string): Map<string, string> {
+  const files = new Map<string, string>();
+  for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = path.resolve(entry.parentPath, entry.name);
+    files.set(encodeURI(`/${path.relative(dir, file).split(path.sep).join('/')}`), file);
+  }
+  return files;
+}
+
+async function sendFile(res: http.ServerResponse, file: string): Promise<void> {
+  let content: Buffer;
+  try {
+    content = await fs.promises.readFile(file);
+  } catch {
+    // A new build replaced the file after startup.
+    sendJson(res, 404, { error: 'Not found' });
+    return;
+  }
+  res.writeHead(200, {
+    'content-type': MIME_TYPES[path.extname(file)] ?? 'application/octet-stream',
+    'content-length': content.length,
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': CONTENT_SECURITY_POLICY,
+  });
+  // Node leaves the body out for HEAD.
+  res.end(content);
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -141,6 +203,18 @@ export function createDaemonServer(options: DaemonServerOptions) {
   const isAuthorizedWs = (req: http.IncomingMessage, url: URL): boolean =>
     isAuthorizedHttp(req) || url.searchParams.get('token') === options.authToken;
 
+  const staticFiles = options.webDistDir === undefined ? undefined : scanStaticFiles(options.webDistDir);
+  const indexHtml = staticFiles?.get('/index.html');
+
+  /** The static file for a request, or undefined for a 404. */
+  const findStaticFile = (req: http.IncomingMessage, url: URL): string | undefined => {
+    const file = staticFiles?.get(url.pathname);
+    if (file) return file;
+    // A dot is a file extension or a `..`, which `url` no longer shows. No UI route has one.
+    const rawPath = (req.url ?? '/').split('?')[0];
+    return /\.|%2e/i.test(rawPath) ? undefined : indexHtml;
+  };
+
   const wss = new WebSocketServer({ noServer: true });
   const clients = new Set<WebSocket>();
 
@@ -174,12 +248,21 @@ export function createDaemonServer(options: DaemonServerOptions) {
       sendJson(res, 403, { error: 'Forbidden' });
       return;
     }
+
+    const method = req.method ?? 'GET';
+    const isApi = /^\/(api|ws)(\/|$)/.test(url.pathname);
+    // Public also when auth is required: a browser cannot send the token when it opens a page.
+    if (staticFiles && !isApi && (method === 'GET' || method === 'HEAD')) {
+      const file = findStaticFile(req, url);
+      if (file) await sendFile(res, file);
+      else sendJson(res, 404, { error: 'Not found' });
+      return;
+    }
+
     if (!isAuthorizedHttp(req)) {
       sendJson(res, 401, { error: 'Unauthorized' });
       return;
     }
-
-    const method = req.method ?? 'GET';
 
     try {
       if (method === 'GET' && url.pathname === '/api/health') {

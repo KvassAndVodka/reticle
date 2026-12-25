@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Reticle",
+  "version": "0.1.0",
+  "identifier": "dev.reticle.desktop",
+  "app": {
+    "windows": [],
+    "security": {
+      "capabilities": []
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb"],
+    "icon": ["icons/icon.png"],
+    "resources": {
+      "../../daemon/dist/index.mjs": "daemon/dist/index.mjs",
+      "../../web/dist": "web/dist"
+    }
+  }
+}

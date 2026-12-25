@@ -23,7 +23,7 @@ function gitOnlyPath(): string {
 async function startDaemon(env: Record<string, string>) {
   const daemon = spawn(process.execPath, ['--experimental-strip-types', entry], {
     env: { RETICLE_PORT: '0', ...env },
-    stdio: ['ignore', 'pipe', 'inherit'],
+    stdio: ['pipe', 'pipe', 'inherit'],
   });
   onTestFinished(() => void daemon.kill('SIGKILL'));
   const exited = once(daemon, 'exit');
@@ -35,6 +35,8 @@ async function startDaemon(env: Record<string, string>) {
       daemon.kill(signal);
       return exited;
     },
+    closeStdin: () => void daemon.stdin.end(),
+    exited,
   };
 }
 
@@ -281,6 +283,33 @@ describe('daemon restart', () => {
     await start();
     expect(fs.readdirSync(links).sort()).toEqual(['first', 'second']);
     expect(fs.realpathSync(path.join(links, 'second'))).toBe(path.join(skills, 'second'));
+  });
+
+  it('stops with its Harness when stdin closes, only if the desktop shell asks for it', async () => {
+    const { env } = setUp();
+    const pidFile = path.join(createTempDir(), 'pid');
+    // The shell writes its own pid and variable, then becomes the Harness.
+    fs.writeFileSync(
+      path.join(env.PATH, 'claude-agent-acp'),
+      `#!/bin/sh
+echo "$$ $RETICLE_EXIT_ON_STDIN_CLOSE" > "${pidFile}"
+exec "${process.execPath}" "${fakeHarness}"
+`,
+    );
+
+    const plain = await startDaemon(env);
+    plain.closeStdin();
+    await create(plain.baseUrl);
+    expect(await plain.stop('SIGTERM')).toEqual([0, null]);
+
+    const { baseUrl, closeStdin, exited } = await startDaemon({ ...env, RETICLE_EXIT_ON_STDIN_CLOSE: '1' });
+    await create(baseUrl);
+    const [pid, inherited] = fs.readFileSync(pidFile, 'utf8').replace('\n', '').split(' ');
+    expect(inherited).toBe('');
+    expect(process.kill(Number(pid), 0)).toBe(true);
+    closeStdin();
+    expect(await exited).toEqual([0, null]);
+    expect(() => process.kill(Number(pid), 0)).toThrow('ESRCH');
   });
 
   it('does not start a second daemon on the same data', async () => {

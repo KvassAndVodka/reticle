@@ -97,6 +97,10 @@ h2 {
   min-width: 0;
 }
 
+.new-session > .repo-path {
+  flex-basis: 100%;
+}
+
 .new-session label {
   display: flex;
   flex-basis: 100%;

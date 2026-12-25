@@ -1,0 +1,21 @@
+[package]
+name = "reticle-desktop"
+version = "0.1.0"
+description = "Thin desktop shell around the Reticle daemon"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["webview-data-url"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The same versions that Tauri uses. Tauri has no way to run `beforeunload` when a window closes.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+webkit2gtk = "3.1"

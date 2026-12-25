@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { EnvManager } from './env-manager.ts';
 import { createDaemonServer } from './server.ts';
 import { SessionManager } from './session-state.ts';
@@ -9,6 +11,11 @@ import { WorktreeManager } from './worktree-manager.ts';
 const host = process.env.RETICLE_HOST ?? '127.0.0.1';
 const port = Number(process.env.RETICLE_PORT ?? '4321');
 const authToken = process.env.RETICLE_TOKEN;
+// Correct from src/, from dist/, and in the desktop bundle, which keeps the same layout.
+const webDistDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../web/dist');
+const exitOnStdinClose = process.env.RETICLE_EXIT_ON_STDIN_CLOSE === '1';
+// A daemon that a Harness starts must not inherit this.
+delete process.env.RETICLE_EXIT_ON_STDIN_CLOSE;
 const dataDir = path.join(os.homedir(), '.reticle');
 const defaultHarness = { name: 'claude-code', spawn: { command: 'claude-agent-acp' } };
 
@@ -36,6 +43,7 @@ const daemon = createDaemonServer({
   ),
   envManager,
   defaultHarness,
+  webDistDir: fs.existsSync(webDistDir) ? webDistDir : undefined,
 });
 
 const addr = await daemon.start();
@@ -58,3 +66,9 @@ process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 // The terminal closed.
 process.on('SIGHUP', shutdown);
+if (exitOnStdinClose) {
+  // The desktop shell holds the other end, so this also fires when the shell crashes.
+  process.stdin.on('end', shutdown);
+  process.stdin.on('close', shutdown);
+  process.stdin.resume();
+}

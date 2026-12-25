@@ -4,7 +4,7 @@ status: accepted
 
 # Package Reticle as a Tauri shell around a TypeScript daemon
 
-Reticle v1 ships as a Tauri desktop app that acts only as a thin native shell around a local Node.js 22+ / TypeScript sidecar daemon. The React + Vite + TypeScript UI talks to the daemon over HTTP (REST/JSON) for user actions and WebSocket for live Session streams. All core logic (ACP client, Session state machine, git worktree manager, `~/.agents` symlinker, and `~/.reticle/reticle.db` via `node:sqlite`) lives in the TypeScript daemon. This keeps the codebase in one language while the maintainer learns JS/TS and React, and preserves a network boundary for phone-browser AFK access (e.g., over Tailscale) and future self-hosting without rewriting the backend.
+Reticle v1 ships as a Tauri desktop app that acts only as a thin native shell around a local Node.js 24+ / TypeScript sidecar daemon. The React + Vite + TypeScript UI talks to the daemon over HTTP (REST/JSON) for user actions and WebSocket for live Session streams. All core logic (ACP client, Session state machine, git worktree manager, `~/.agents` symlinker, and `~/.reticle/reticle.db` via `node:sqlite`) lives in the TypeScript daemon. This keeps the codebase in one language while the maintainer learns JS/TS and React, and preserves a network boundary for phone-browser AFK access (e.g., over Tailscale) and future self-hosting without rewriting the backend.
 
 ## Guardrails
 

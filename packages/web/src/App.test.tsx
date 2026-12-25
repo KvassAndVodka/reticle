@@ -185,6 +185,37 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     expect(sendButton()).toBeEnabled();
   });
 
+  it('sends the repository path only when it is filled in', async () => {
+    const user = await renderWith();
+    const pathInput = screen.getByLabelText('Repository path (optional)');
+    const bodies = () =>
+      fetchStub.mock.calls
+        .filter(([url, init]) => url === '/api/sessions' && init?.method === 'POST')
+        .map(([, init]) => JSON.parse(String(init?.body)));
+
+    await user.type(pathInput, '  ');
+    await user.click(newSessionButton());
+    await waitFor(() => expect(newSessionButton()).toBeEnabled());
+    await user.clear(pathInput);
+    await user.type(pathInput, ' /home/me/my repo ');
+    await user.click(newSessionButton());
+    await waitFor(() => expect(bodies()).toEqual([{}, { repoPath: '/home/me/my repo' }]));
+  });
+
+  it('asks before the page closes only while a Session is active, also one in the background', async () => {
+    await renderWith(one, two);
+    const isBlocked = () => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+    expect(focusedName()).toBe('Task 2');
+    for (const active of ['planning', 'running', 'waiting'] as const) {
+      emitStatus(active);
+      expect([active, isBlocked()]).toEqual([active, true]);
+    }
+    for (const inactive of ['idle', 'disconnected', 'errored'] as const) {
+      emitStatus(inactive);
+      expect([inactive, isBlocked()]).toEqual([inactive, false]);
+    }
+  });
+
   it('shows the daemon error message when a Session fails to start', async () => {
     const user = await renderWith();
     create = () => Response.json({ error: 'Harness failed to start' }, { status: 502 });

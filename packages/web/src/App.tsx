@@ -32,6 +32,8 @@ const STATUS_LABELS: Record<SessionStatus, string> = {
 const statusLabel = ({ status, interrupting }: SessionInfo) =>
   interrupting ? 'Interrupting…' : STATUS_LABELS[status];
 
+const ACTIVE_STATUSES: SessionStatus[] = ['planning', 'running', 'waiting'];
+
 /** Longer than a double press, so that it cannot approve a queued request unread. */
 const APPROVE_GUARD_MS = 500;
 
@@ -260,6 +262,8 @@ export function App({ client }: AppProps) {
   /** Only the user changes this. It stays the same when the focus moves to another Session. */
   const [tab, setTab] = useState<'Output' | 'Changes' | 'History'>('Output');
   const [newName, setNewName] = useState('');
+  /** Kept after a Session starts: the next one is often in the same repository. */
+  const [repoPath, setRepoPath] = useState('');
   const [skipPlan, setSkipPlan] = useState(false);
   const [creating, setCreating] = useState(false);
   /** Errors that belong to no Session: loading the list, or creating a Session. */
@@ -281,7 +285,8 @@ export function App({ client }: AppProps) {
   const [readableId, setReadableId] = useState<string>();
   const canApprove = undecided && (checkpoint?.kind === 'plan' || checkpointId === readableId);
   const canReject = undecided && checkpoint?.kind === 'permission';
-  const isActive = focused !== undefined && ['planning', 'running', 'waiting'].includes(focused.info.status);
+  const isActive = focused !== undefined && ACTIVE_STATUSES.includes(focused.info.status);
+  const anyActive = sessions.some(({ info }) => ACTIVE_STATUSES.includes(info.status));
   const canType = isActive || focused?.info.status === 'idle';
   const canSend =
     canType &&
@@ -412,6 +417,17 @@ export function App({ client }: AppProps) {
   });
 
   useEffect(() => {
+    if (!anyActive) return;
+    function handleBeforeUnload(e: BeforeUnloadEvent) {
+      e.preventDefault();
+      // Older browsers ask only when this is set.
+      e.returnValue = '';
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [anyActive]);
+
+  useEffect(() => {
     // A closed row takes its focused button with it; do not strand keyboard users.
     if (closedIds.length > 0 && document.activeElement === document.body) {
       (promptRef.current ?? newNameRef.current)?.focus();
@@ -425,6 +441,7 @@ export function App({ client }: AppProps) {
     try {
       const session = await client.createSession({
         name: newName.trim() || undefined,
+        repoPath: repoPath.trim() || undefined,
         skipPlan: skipPlan || undefined,
       });
       dispatch({ type: 'created', session, userSwitchesAtStart: userSwitches });
@@ -521,6 +538,14 @@ export function App({ client }: AppProps) {
           <button type="submit" disabled={creating}>
             New Session
           </button>
+          <input
+            className="repo-path"
+            aria-label="Repository path (optional)"
+            placeholder="Repository path (optional)"
+            spellCheck={false}
+            value={repoPath}
+            onChange={(e) => setRepoPath(e.target.value)}
+          />
           <label>
             <input type="checkbox" checked={skipPlan} onChange={(e) => setSkipPlan(e.target.checked)} />
             Skip plan

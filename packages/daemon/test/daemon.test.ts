@@ -230,6 +230,106 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     });
   });
 
+  describe('web UI', () => {
+    /** A built UI, with a file next to it that must stay out of reach. */
+    function createWebDist(): string {
+      const root = createTempDir();
+      const dist = path.join(root, 'dist');
+      fs.mkdirSync(path.join(dist, 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'secret'), 'secret');
+      fs.writeFileSync(path.join(dist, 'index.html'), '<p>UI</p>');
+      fs.writeFileSync(path.join(dist, 'assets', 'app.js'), 'let app;');
+      fs.writeFileSync(path.join(dist, 'assets', 'app.css'), 'p {}');
+      return dist;
+    }
+
+    /** fetch() resolves `..` before it sends the request. */
+    const rawGet = (port: number, rawPath: string, headers = {}) =>
+      new Promise<{ status?: number; body: string }>((resolve, reject) => {
+        http
+          .get({ port, host: '127.0.0.1', path: rawPath, headers }, (res) => {
+            let body = '';
+            res.on('data', (chunk) => (body += chunk));
+            res.on('end', () => resolve({ status: res.statusCode, body }));
+          })
+          .on('error', reject);
+      });
+
+    it.each([
+      ['/', 'text/html; charset=utf-8', '<p>UI</p>'],
+      ['/index.html?x=1', 'text/html; charset=utf-8', '<p>UI</p>'],
+      ['/some/route', 'text/html; charset=utf-8', '<p>UI</p>'],
+      ['/apiary', 'text/html; charset=utf-8', '<p>UI</p>'],
+      ['/assets/app.js', 'text/javascript; charset=utf-8', 'let app;'],
+      ['/assets/app.css', 'text/css; charset=utf-8', 'p {}'],
+    ])('serves %s', async (urlPath, type, body) => {
+      const { baseUrl } = await startDaemon({ webDistDir: createWebDist() });
+      const res = await fetch(`${baseUrl}${urlPath}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe(type);
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+      expect(await res.text()).toBe(body);
+
+      const head = await fetch(`${baseUrl}${urlPath}`, { method: 'HEAD' });
+      expect(head.status).toBe(200);
+      expect(head.headers.get('content-length')).toBe(String(body.length));
+      expect(await head.text()).toBe('');
+    });
+
+    it('answers 404 instead of the UI for missing files, API paths and other methods', async () => {
+      const dist = createWebDist();
+      const { baseUrl } = await startDaemon({ webDistDir: dist });
+      for (const urlPath of ['/assets/missing.js', '/missing.css', '/api', '/api/missing', '/ws']) {
+        const res = await fetch(`${baseUrl}${urlPath}`);
+        expect([urlPath, res.status, await res.json()]).toEqual([urlPath, 404, { error: 'Not found' }]);
+      }
+      expect((await fetch(baseUrl, { method: 'POST' })).status).toBe(404);
+
+      // A new build can remove a file that was there at startup.
+      fs.rmSync(path.join(dist, 'assets', 'app.js'));
+      expect((await fetch(`${baseUrl}/assets/app.js`)).status).toBe(404);
+    });
+
+    it.each(['/../secret', '/assets/../../secret', '/%2e%2e/secret', '/..%2fsecret', '/%2e%2e%2fsecret'])(
+      'does not leave the UI folder for %s',
+      async (rawPath) => {
+        const { port } = await startDaemon({ webDistDir: createWebDist() });
+        const { status, body } = await rawGet(port, rawPath);
+        expect(status).toBe(404);
+        expect(body).not.toContain('secret');
+      },
+    );
+
+    it('checks Host and Origin for the UI too', async () => {
+      const { baseUrl, port } = await startDaemon({ webDistDir: createWebDist() });
+      expect((await rawGet(port, '/', { host: 'evil.example' })).status).toBe(403);
+      expect((await fetch(baseUrl, { headers: { Origin: 'https://evil.example' } })).status).toBe(403);
+    });
+
+    it('is public beyond localhost, while the API still needs the token', async () => {
+      const { baseUrl, wsUrl } = await startDaemon({
+        host: '0.0.0.0',
+        authToken: 'secret-token',
+        webDistDir: createWebDist(),
+      });
+      expect((await fetch(baseUrl)).status).toBe(200);
+      expect((await fetch(`${baseUrl}/assets/app.js`)).status).toBe(200);
+      for (const urlPath of ['/api', '/api/health', '/api/sessions', '/ws']) {
+        expect([urlPath, (await fetch(`${baseUrl}${urlPath}`)).status]).toEqual([urlPath, 401]);
+      }
+      expect((await fetch(baseUrl, { method: 'POST' })).status).toBe(401);
+      await expect(openWs(wsUrl)).rejects.toThrow('401');
+      const headers = { Authorization: 'Bearer secret-token' };
+      expect((await fetch(`${baseUrl}/api/health`, { headers })).status).toBe(200);
+    });
+
+    it('serves only the API without a built UI', async () => {
+      const { baseUrl } = await startDaemon();
+      expect((await fetch(baseUrl)).status).toBe(404);
+    });
+  });
+
   it('returns 400 for malformed URLs, bodies and blank prompts', async () => {
     const { baseUrl } = await startDaemon();
     expect((await fetch(`${baseUrl}//`)).status).toBe(400);
