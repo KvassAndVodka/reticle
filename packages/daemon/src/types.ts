@@ -9,6 +9,10 @@ export interface SessionInfo {
   branch: string;
   worktreePath: string;
   status: SessionStatus;
+  /** The Harness is in plan mode: it proposes a Plan before it changes files. */
+  planMode: boolean;
+  /** What the user must decide. Set only while `status` is `waiting`. */
+  checkpoint?: { id: string; kind: 'plan'; plan: string };
   acpSessionId?: string;
   createdAt: string;
 }

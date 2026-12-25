@@ -86,10 +86,32 @@ h2 {
   gap: 0.5rem;
 }
 
-.new-session input,
+.new-session {
+  flex-wrap: wrap;
+}
+
+.new-session > input,
 .prompt input {
   flex: 1;
   min-width: 0;
+}
+
+.new-session label {
+  display: flex;
+  flex-basis: 100%;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.primary,
+.primary:hover:enabled {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+.primary:disabled {
+  opacity: 0.6;
 }
 
 .new-session button {
@@ -174,9 +196,27 @@ nav {
   color: var(--accent);
 }
 
+.session-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.badge {
+  padding: 0 0.4rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
 /* The one status that needs the user now. */
 .status-waiting {
-  color: #8a4b00;
+  padding: 0.05rem 0.5rem;
+  border-radius: 6px;
+  background: #8a4b00;
+  color: #fff;
   font-weight: 600;
 }
 
@@ -214,6 +254,72 @@ main header {
   overflow-wrap: anywhere;
 }
 
+/* The Plan is what the user reads now; it gets most of the height. */
+.plan {
+  flex: 4;
+  min-height: 0;
+  padding: 0 1rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.plan > * {
+  max-width: 80ch;
+  margin: 0.8rem 0;
+}
+
+.plan h1 {
+  font-size: 1.3rem;
+}
+
+.plan :is(ul, ol) {
+  padding-left: 1.5rem;
+}
+
+.plan ul {
+  list-style: disc;
+}
+
+.plan .contains-task-list {
+  list-style: none;
+}
+
+.plan table {
+  border-collapse: collapse;
+}
+
+.plan :is(th, td) {
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--line);
+  text-align: left;
+}
+
+.plan pre {
+  padding: 0.75rem;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.diagram {
+  --pele-fg: var(--text);
+  --pele-muted: var(--muted);
+  --pele-line: var(--muted);
+  --pele-surface: var(--surface);
+  --pele-surface-alt: #ebebee;
+  --pele-border: #a0a0a8;
+  --pele-accent: var(--accent);
+  --pele-error: var(--danger);
+  --pele-radius: 6px;
+}
+
+.diagram-error .error {
+  white-space: pre-wrap;
+  font-family: monospace;
+}
+
 .empty {
   margin: auto;
   color: var(--muted);
@@ -238,6 +344,19 @@ main header {
 
   main {
     padding: 1rem;
+  }
+
+  /* The page scrolls here, so the Plan takes its full height. */
+  .plan {
+    flex: none;
+  }
+
+  .prompt {
+    flex-wrap: wrap;
+  }
+
+  .prompt input {
+    flex-basis: 12rem;
   }
 
   /* iOS zooms into inputs below 16px. */

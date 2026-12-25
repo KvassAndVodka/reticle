@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { AcpClient } from './acp-client.ts';
+import { AcpClient, type PermissionDecision, type PermissionRequest } from './acp-client.ts';
 import type { DaemonEvent, HarnessSpawnConfig, SessionInfo, SessionStatus } from './types.ts';
 import type { Worktree, WorktreeManager } from './worktree-manager.ts';
 
@@ -9,8 +9,15 @@ export interface CreateSessionInput {
   harness: string;
   repoPath: string;
   name?: string;
+  /** Start in the Harness's default mode instead of plan mode. */
+  skipPlan?: boolean;
   spawn: HarnessSpawnConfig;
 }
+
+export type CheckpointResolution = { checkpointId: string } & (
+  | { decision: 'approve' }
+  | { decision: 'revise'; feedback: string }
+);
 
 export class SessionNotFoundError extends Error {
   constructor(sessionId: string) {
@@ -39,6 +46,10 @@ interface TrackedSession {
   client: AcpClient;
   /** Set while the user closes the Session. Its Harness going away is then not an error. */
   closing: boolean;
+  /** Answers the permission request behind `info.checkpoint`. */
+  decide?: (decision: PermissionDecision) => void;
+  /** Sent as the next prompt when the turn with the rejected Plan ends. */
+  feedback?: string;
 }
 
 function toError(err: unknown): Error {
@@ -49,8 +60,13 @@ function toError(err: unknown): Error {
  * Session lifecycle state machine.
  *
  * Owns `SessionInfo` records, their `AcpClient` instances and their git worktrees,
- * transitions status (`initializing` -> `idle` <-> `running`, any -> `errored`, which is terminal),
- * and emits `DaemonEvent` updates to WebSocket subscribers.
+ * transitions status, and emits `DaemonEvent` updates to WebSocket subscribers:
+ *
+ * - `initializing` -> `idle`
+ * - `idle` -> `planning` (in plan mode) or `running`, and back when the turn ends
+ * - `planning` or `running` -> `waiting` when a Plan arrives
+ * - `waiting` -> `running` (approved) or `planning` (sent back with feedback)
+ * - any -> `errored`, which is terminal
  */
 export class SessionManager {
   private readonly worktreeManager: WorktreeManager;
@@ -107,6 +123,7 @@ export class SessionManager {
       harness: input.harness,
       ...worktree,
       status: 'initializing',
+      planMode: !input.skipPlan,
       createdAt: new Date().toISOString(),
     };
     const client = new AcpClient({ ...input.spawn, cwd: worktree.worktreePath });
@@ -114,11 +131,20 @@ export class SessionManager {
     // Track before the next await so closeAll() can always reach the child process.
     this.sessions.set(id, session);
     client.onUpdate((text) => this.emit({ type: 'session:chunk', sessionId: id, text }));
+    client.onModeChange((modeId) => this.setPlanMode(session, modeId === 'plan'));
+    client.onPermissionRequest((request) => this.handlePermission(session, request));
     this.emit({ type: 'session:status', session: { ...info } });
 
     try {
       await client.start();
-      info.acpSessionId = await client.newSession(worktree.worktreePath);
+      const { sessionId, modes } = await client.newSession(worktree.worktreePath);
+      info.acpSessionId = sessionId;
+      const targetMode = input.skipPlan ? 'default' : 'plan';
+      if (!input.skipPlan && !modes?.availableModes.some((mode) => mode.id === 'plan')) {
+        throw new Error('Harness has no plan mode. Skip the Plan to start this Session.');
+      }
+      // A Harness without modes has nothing to switch.
+      if (modes && modes.currentModeId !== targetMode) await client.setMode(sessionId, targetMode);
     } catch (err) {
       await client.close();
       this.sessions.delete(id);
@@ -135,26 +161,40 @@ export class SessionManager {
   /** Start a prompt turn. Validates synchronously; the outcome arrives through events. */
   sendPrompt(sessionId: string, text: string): void {
     const session = this.requireSession(sessionId);
-    const { info, client } = session;
+    const { info } = session;
     if (session.closing) throw new SessionStateError('take a prompt', 'closing');
     if (info.status !== 'idle' || !info.acpSessionId) {
       throw new SessionStateError('take a prompt', info.status);
     }
 
-    this.setStatus(session, 'running');
-    client
-      .prompt(info.acpSessionId, text)
-      .then(() => this.setStatus(session, 'idle'))
-      .catch((err: unknown) => {
-        if (session.closing) return;
-        const error = toError(err);
-        if (client.isClosed) {
-          this.fail(session, error);
-          return;
-        }
-        this.emit({ type: 'session:error', sessionId, message: error.message });
-        this.setStatus(session, 'idle');
-      });
+    this.setStatus(session, info.planMode ? 'planning' : 'running');
+    void this.runTurns(session, info.acpSessionId, text);
+  }
+
+  /**
+   * Approve the Plan a Session waits on, or send it back with feedback.
+   * Validates synchronously; the outcome arrives through events.
+   */
+  resolveCheckpoint(sessionId: string, resolution: CheckpointResolution): void {
+    const session = this.requireSession(sessionId);
+    const { info, decide } = session;
+    if (session.closing) throw new SessionStateError('resolve a Checkpoint', 'closing');
+    if (!info.checkpoint || !decide) throw new SessionStateError('resolve a Checkpoint', info.status);
+    if (info.checkpoint.id !== resolution.checkpointId) {
+      throw new SessionStateError('resolve an outdated Checkpoint', info.status);
+    }
+
+    // Taken here, because leaving `waiting` rejects a request that still has no decision.
+    session.decide = undefined;
+    if (resolution.decision === 'approve') {
+      info.planMode = false;
+      this.setStatus(session, 'running');
+      decide('allow_once');
+    } else {
+      session.feedback = resolution.feedback;
+      this.setStatus(session, 'planning');
+      decide('reject_once');
+    }
   }
 
   /**
@@ -221,8 +261,68 @@ export class SessionManager {
     }
   }
 
-  private setStatus({ info, closing }: TrackedSession, status: SessionStatus): void {
-    if (closing || info.status === 'errored') return;
+  /** Run a prompt turn, then one more for each Plan the user sent back, then go `idle`. */
+  private async runTurns(session: TrackedSession, acpSessionId: string, prompt: string): Promise<void> {
+    const { info, client } = session;
+    let text: string | undefined = prompt;
+    while (text !== undefined) {
+      try {
+        // A Plan sent back outside plan mode must still be revised inside it.
+        if (info.status === 'planning' && !info.planMode) await client.setMode(acpSessionId, 'plan');
+        await client.prompt(acpSessionId, text);
+      } catch (err) {
+        if (session.closing) return;
+        const error = toError(err);
+        if (client.isClosed) {
+          this.fail(session, error);
+          return;
+        }
+        this.emit({ type: 'session:error', sessionId: info.id, message: error.message });
+      }
+      text = session.feedback;
+      session.feedback = undefined;
+    }
+    this.setStatus(session, 'idle');
+  }
+
+  /** Hold a Plan until the user decides. Reject everything else. */
+  private handlePermission(
+    session: TrackedSession,
+    { title, plan }: PermissionRequest,
+  ): PermissionDecision | Promise<PermissionDecision> {
+    const { info, closing, feedback } = session;
+    // With feedback still to deliver, another Plan is already outdated.
+    if (closing || (plan !== undefined && feedback !== undefined)) return 'reject_once';
+    if (plan === undefined || (info.status !== 'planning' && info.status !== 'running')) {
+      this.emit({
+        type: 'session:error',
+        sessionId: info.id,
+        message: `Reticle rejected a permission request it cannot show yet: ${title}`,
+      });
+      return 'reject_once';
+    }
+    return new Promise((resolve) => {
+      session.decide = resolve;
+      info.checkpoint = { id: randomUUID(), kind: 'plan', plan };
+      this.setStatus(session, 'waiting');
+    });
+  }
+
+  private setPlanMode({ info, closing }: TrackedSession, planMode: boolean): void {
+    if (closing || info.planMode === planMode) return;
+    info.planMode = planMode;
+    this.emit({ type: 'session:status', session: { ...info } });
+  }
+
+  private setStatus(session: TrackedSession, status: SessionStatus): void {
+    const { info } = session;
+    if (session.closing || info.status === 'errored') return;
+    if (status !== 'waiting') {
+      delete info.checkpoint;
+      // Still set only when the turn ended or the Harness died before the user decided.
+      session.decide?.('reject_once');
+      session.decide = undefined;
+    }
     info.status = status;
     this.emit({ type: 'session:status', session: { ...info } });
   }

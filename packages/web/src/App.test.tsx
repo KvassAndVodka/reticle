@@ -13,6 +13,7 @@ function makeSession(n: number, overrides: Partial<SessionInfo> = {}): SessionIn
     branch: `reticle/task-${n}`,
     worktreePath: `/tmp/worktrees/repo-${n}`,
     status: 'idle',
+    planMode: false,
     acpSessionId: `fake-session-${n}`,
     createdAt: `2026-12-22T00:00:0${n}.000Z`,
     ...overrides,
@@ -44,6 +45,7 @@ const emitStatus = (status: SessionInfo['status'], base = one) =>
 describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
   let existing: SessionInfo[];
   let promptStatus: number;
+  let checkpointStatus: number;
   /** Answers POST /api/sessions. */
   let create: () => Response | Promise<Response>;
   /** Answers DELETE /api/sessions/:id. */
@@ -53,12 +55,14 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     if (url === '/api/sessions') return Response.json({ sessions: existing });
     if (init?.method === 'DELETE') return close(url);
     if (url.endsWith('/prompt')) return Response.json({}, { status: promptStatus });
+    if (url.endsWith('/checkpoint')) return Response.json({}, { status: checkpointStatus });
     return Response.json({}, { status: 404 });
   });
 
   beforeEach(() => {
     existing = [];
     promptStatus = 202;
+    checkpointStatus = 202;
     create = () => Response.json({ session: one }, { status: 201 });
     close = () => new Response(null, { status: 204 });
     fetchStub.mockClear();
@@ -277,5 +281,145 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     await user.click(closeButton(one));
     expect(await screen.findByRole('alert')).toHaveTextContent('git failed');
     expect(discardButton()).toBeNull();
+  });
+
+  describe('Plans', () => {
+    const waitingAt = (plan: string, base = one, id = 'cp-1'): SessionInfo => ({
+      ...base,
+      status: 'waiting',
+      planMode: true,
+      checkpoint: { id, kind: 'plan', plan },
+    });
+    const planView = () => screen.getByRole('region', { name: 'Plan' });
+    const feedbackInput = () => screen.getByLabelText('Feedback on the Plan');
+    const approveButton = () => screen.getByRole('button', { name: 'Approve Plan' });
+    const checkpointCalls = () =>
+      fetchStub.mock.calls
+        .filter(([url]) => url.endsWith('/checkpoint'))
+        .map(([url, init]) => [url, JSON.parse(String(init?.body))]);
+
+    it('starts a Session without a Plan only when asked, once', async () => {
+      const user = await renderWith();
+      const skipPlan = screen.getByRole('checkbox', { name: 'Skip plan' });
+      expect(skipPlan).not.toBeChecked();
+
+      await user.click(skipPlan);
+      await user.click(newSessionButton());
+      expect(fetchStub).toHaveBeenLastCalledWith(
+        '/api/sessions',
+        expect.objectContaining({ body: JSON.stringify({ skipPlan: true }) }),
+      );
+      await waitFor(() => expect(skipPlan).not.toBeChecked());
+
+      await user.click(newSessionButton());
+      expect(fetchStub).toHaveBeenLastCalledWith('/api/sessions', expect.objectContaining({ body: '{}' }));
+    });
+
+    it('marks an idle Session in plan mode', async () => {
+      await renderWith({ ...one, planMode: true }, two);
+      expect(within(row(one)).getByText('Plan mode')).toBeInTheDocument();
+      expect(within(row(two)).queryByText('Plan mode')).toBeNull();
+      emitStatus('planning', { ...one, planMode: true });
+      expect(within(row(one)).queryByText('Plan mode')).toBeNull();
+    });
+
+    it('renders Markdown and Mermaid without images, raw HTML or unsafe links', async () => {
+      const diagram = '```mermaid\nflowchart LR\n  A[Plan] --> B[Write]\n```';
+      await renderWith(
+        waitingAt(
+          `# Add login\n\n- first step\n\n| Option | Cost |\n| --- | --- |\n| JWT | Low |\n\n${diagram}\n\n${diagram}\n
+![logo](https://evil.example/x.png) <img src="https://evil.example/y.png"> [docs](https://example.com) [bad](javascript:alert)`,
+        ),
+      );
+      const plan = within(planView());
+      expect(plan.getByRole('heading', { name: 'Add login' })).toBeInTheDocument();
+      expect(plan.getByRole('listitem')).toHaveTextContent('first step');
+      expect(plan.getByRole('cell', { name: 'JWT' })).toBeInTheDocument();
+      expect(planView().querySelectorAll('svg.pele-flowchart')).toHaveLength(2);
+      expect(planView().querySelector('svg')).toHaveTextContent('Write');
+
+      expect(planView().querySelector('img')).toBeNull();
+      expect(planView()).toHaveTextContent('[Image not loaded: logo]');
+      const link = plan.getByRole('link', { name: 'docs' });
+      expect(link).toHaveAttribute('target', '_blank');
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+      expect(planView().innerHTML).not.toContain('javascript:');
+    });
+
+    it('shows the error and the source of a diagram it cannot draw', async () => {
+      await renderWith(waitingAt('Before\n\n```mermaid\nflowchart LR\n  A --\n```\n\nAfter'));
+      expect(planView()).toHaveTextContent(/Before.*Could not draw this diagram: Parse error on line 2.*After/);
+      expect(within(planView()).getByText(/^flowchart LR\s+A --\s*$/)).toBeInTheDocument();
+      expect(planView().querySelector('svg')).toBeNull();
+    });
+
+    it('approves with the button, once', async () => {
+      const user = await renderWith(waitingAt('# Plan'));
+      await user.click(approveButton());
+      expect(approveButton()).toBeDisabled();
+      await user.keyboard('{Alt>}a{/Alt}');
+      expect(checkpointCalls()).toEqual([
+        ['/api/sessions/sess-1/checkpoint', { checkpointId: 'cp-1', decision: 'approve' }],
+      ]);
+
+      emitStatus('running');
+      expect(screen.queryByRole('region', { name: 'Plan' })).toBeNull();
+      expect(promptInput()).toHaveFocus();
+    });
+
+    it('approves with Alt+A, only at a Checkpoint', async () => {
+      const user = await renderWith(one);
+      await user.keyboard('{Alt>}a{/Alt}');
+      expect(checkpointCalls()).toEqual([]);
+
+      emit({ type: 'session:status', session: waitingAt('# Plan') });
+      await user.type(feedbackInput(), 'x');
+      await user.keyboard('a{Alt>}a{/Alt}');
+      expect(checkpointCalls()).toEqual([
+        ['/api/sessions/sess-1/checkpoint', { checkpointId: 'cp-1', decision: 'approve' }],
+      ]);
+    });
+
+    it('sends feedback with Enter and shows the revised Plan', async () => {
+      const user = await renderWith(waitingAt('# First'));
+      await user.type(feedbackInput(), '{Enter}');
+      expect(checkpointCalls()).toEqual([]);
+
+      await user.type(feedbackInput(), ' use two files {Enter}');
+      expect(checkpointCalls()).toEqual([
+        [
+          '/api/sessions/sess-1/checkpoint',
+          { checkpointId: 'cp-1', decision: 'revise', feedback: ' use two files ' },
+        ],
+      ]);
+      await waitFor(() => expect(feedbackInput()).toHaveValue(''));
+
+      emit({ type: 'session:status', session: waitingAt('# Second', one, 'cp-2') });
+      expect(within(planView()).getByRole('heading', { name: 'Second' })).toBeInTheDocument();
+      expect(approveButton()).toBeEnabled();
+    });
+
+    it('keeps the feedback and allows a retry when the daemon rejects it', async () => {
+      checkpointStatus = 409;
+      const user = await renderWith(waitingAt('# Plan'));
+      await user.type(feedbackInput(), 'keep me{Enter}');
+      expect(await screen.findByRole('alert')).toHaveTextContent('409');
+      expect(feedbackInput()).toHaveValue('keep me');
+      expect(approveButton()).toBeEnabled();
+    });
+
+    it('announces a Plan in a background Session without moving focus', async () => {
+      const user = await renderWith(one, two);
+      await user.type(promptInput(), 'typing');
+      emit({ type: 'session:status', session: waitingAt('# Plan') });
+
+      expect(within(row(one)).getByText('Waiting at Checkpoint')).toHaveClass('status-waiting');
+      expect(focusedName()).toBe('Task 2');
+      expect(screen.queryByRole('region', { name: 'Plan' })).toBeNull();
+      expect(promptInput()).toHaveFocus();
+      expect(promptInput()).toHaveValue('typing');
+      await user.keyboard('{Alt>}a{/Alt}');
+      expect(checkpointCalls()).toEqual([]);
+    });
   });
 });

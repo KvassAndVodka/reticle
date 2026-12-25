@@ -8,6 +8,10 @@ export interface SessionInfo {
   branch: string;
   worktreePath: string;
   status: SessionStatus;
+  /** The Harness is in plan mode: it proposes a Plan before it changes files. */
+  planMode: boolean;
+  /** What the user must decide. Set only while `status` is `waiting`. */
+  checkpoint?: { id: string; kind: 'plan'; plan: string };
   acpSessionId?: string;
   createdAt: string;
 }
@@ -18,12 +22,18 @@ export type DaemonEvent =
   | { type: 'session:error'; sessionId: string; message: string }
   | { type: 'session:closed'; sessionId: string };
 
+export type CheckpointResolution = { checkpointId: string } & (
+  | { decision: 'approve' }
+  | { decision: 'revise'; feedback: string }
+);
+
 export interface DaemonClient {
   listSessions(): Promise<SessionInfo[]>;
-  createSession(input: { repoPath?: string; name?: string }): Promise<SessionInfo>;
+  createSession(input: { repoPath?: string; name?: string; skipPlan?: boolean }): Promise<SessionInfo>;
   /** Rejects with status 409 when closing would lose work and `force` is not set. */
   closeSession(sessionId: string, options?: { force?: boolean }): Promise<void>;
   sendPrompt(sessionId: string, text: string): Promise<void>;
+  resolveCheckpoint(sessionId: string, body: CheckpointResolution): Promise<void>;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
 
@@ -79,6 +89,14 @@ export function createBrowserDaemonClient(baseUrl = ''): DaemonClient {
         body: JSON.stringify({ text }),
       });
       if (!res.ok) throw await responseError(res, 'Failed to send prompt');
+    },
+    async resolveCheckpoint(sessionId, body) {
+      const res = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/checkpoint`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw await responseError(res, 'Failed to resolve the Checkpoint');
     },
     subscribe(listener) {
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';

@@ -6,6 +6,7 @@ import {
   HarnessStartError,
   SessionNotFoundError,
   SessionStateError,
+  type CheckpointResolution,
   type SessionManager,
 } from './session-state.ts';
 import type { HarnessSpawnConfig } from './types.ts';
@@ -96,6 +97,19 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
   return parsed as Record<string, unknown>;
 }
 
+function parseCheckpointResolution(body: Record<string, unknown>): CheckpointResolution {
+  const { checkpointId, decision, feedback } = body;
+  if (typeof checkpointId !== 'string' || !checkpointId) {
+    throw new BadRequestError('checkpointId must be a non-empty string');
+  }
+  if (decision === 'approve') return { checkpointId, decision };
+  if (decision !== 'revise') throw new BadRequestError('decision must be "approve" or "revise"');
+  if (typeof feedback !== 'string' || !feedback.trim()) {
+    throw new BadRequestError('Feedback must be non-empty');
+  }
+  return { checkpointId, decision, feedback };
+}
+
 export function createDaemonServer(options: DaemonServerOptions) {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 0;
@@ -162,11 +176,16 @@ export function createDaemonServer(options: DaemonServerOptions) {
 
       if (method === 'POST' && url.pathname === '/api/sessions') {
         const body = await readJsonBody(req);
+        const { skipPlan } = body;
+        if (skipPlan !== undefined && typeof skipPlan !== 'boolean') {
+          throw new BadRequestError('skipPlan must be a boolean');
+        }
         const repoPath = typeof body.repoPath === 'string' ? body.repoPath.trim() : '';
         const session = await options.sessionManager.createSession({
           harness: options.defaultHarness.name,
           repoPath: repoPath || options.defaultRepoPath,
           name: typeof body.name === 'string' ? body.name : undefined,
+          skipPlan,
           spawn: options.defaultHarness.spawn,
         });
         sendJson(res, 201, { session });
@@ -190,6 +209,14 @@ export function createDaemonServer(options: DaemonServerOptions) {
           return;
         }
         options.sessionManager.sendPrompt(promptMatch[1], text);
+        sendJson(res, 202, { ok: true });
+        return;
+      }
+
+      const checkpointMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/checkpoint$/);
+      if (method === 'POST' && checkpointMatch) {
+        const resolution = parseCheckpointResolution(await readJsonBody(req));
+        options.sessionManager.resolveCheckpoint(checkpointMatch[1], resolution);
         sendJson(res, 202, { ok: true });
         return;
       }

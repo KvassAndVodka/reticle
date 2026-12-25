@@ -211,7 +211,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     expect(promptRes.status).toBe(202);
 
     await vi.waitFor(() =>
-      expect(statusesOf(events)).toEqual(['initializing', 'idle', 'running', 'idle']),
+      expect(statusesOf(events)).toEqual(['initializing', 'idle', 'planning', 'idle']),
     );
     expect(outputOf(events)).toBe('Echo: hello reticle');
     expect(errorsOf(events)).toEqual([]);
@@ -250,7 +250,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     await vi.waitFor(() => expect(errorsOf(events)).toHaveLength(1));
 
     expect(errorsOf(events)).toEqual(['Harness exited with code 3: fake harness crashed']);
-    expect(statusesOf(events)).toEqual(['initializing', 'idle', 'running', 'errored']);
+    expect(statusesOf(events)).toEqual(['initializing', 'idle', 'planning', 'errored']);
     expect((await postJson(promptUrl, { text: 'hi' })).status).toBe(409);
   });
 
@@ -281,7 +281,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
   it('isolates parallel Sessions that write the same file in the same repository', async () => {
     const { baseUrl, repo } = await startDaemon();
     const contents = ['one', 'two', 'three'];
-    const sessions = await Promise.all(contents.map(() => createSession(baseUrl)));
+    const sessions = await Promise.all(contents.map(() => createSession(baseUrl, { skipPlan: true })));
     expect(new Set(sessions.map((s) => s.worktreePath)).size).toBe(3);
     expect(new Set(sessions.map((s) => s.branch)).size).toBe(3);
 
@@ -293,6 +293,225 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     expect(fs.readFileSync(path.join(repo, 'README.md'), 'utf8')).toBe('original\n');
     expect(git(repo, 'status', '--porcelain')).toBe('');
     expect(git(repo, 'branch', '--show-current')).toBe('main');
+  });
+
+  describe('Plan mode', () => {
+    /** Send a prompt and wait until the Session stops at a Checkpoint. */
+    async function runToCheckpoint(baseUrl: string, sessionId: string, text: string) {
+      expect((await postJson(`${baseUrl}/api/sessions/${sessionId}/prompt`, { text })).status).toBe(202);
+      return waitForCheckpoint(baseUrl, sessionId);
+    }
+
+    async function waitForCheckpoint(baseUrl: string, sessionId: string, previousId?: string) {
+      return vi.waitFor(async () => {
+        const session = (await listSessions(baseUrl)).find(({ id }) => id === sessionId)!;
+        expect(session.status).toBe('waiting');
+        expect(session.checkpoint!.id).not.toBe(previousId);
+        return session.checkpoint!;
+      });
+    }
+
+    const resolve = (baseUrl: string, sessionId: string, body: unknown) =>
+      postJson(`${baseUrl}/api/sessions/${sessionId}/checkpoint`, body);
+
+    const waitForIdle = (events: DaemonEvent[]) =>
+      vi.waitFor(() => expect(statusesOf(events).slice(2)).toContain('idle'));
+
+    const has = (session: SessionInfo, file: string) => fs.existsSync(path.join(session.worktreePath, file));
+
+    it('starts in plan mode, where the Harness refuses to write', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      expect(session).toMatchObject({ status: 'idle', planMode: true });
+
+      await runPrompt(baseUrl, session.id, 'write notes.txt hi');
+      expect(errorsOf(events)).toEqual([expect.stringContaining('Cannot write notes.txt in plan mode')]);
+      expect(has(session, 'notes.txt')).toBe(false);
+    });
+
+    it('writes without a Plan when skipPlan is set', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl, { skipPlan: true });
+      expect(session.planMode).toBe(false);
+
+      await runPrompt(baseUrl, session.id, 'write notes.txt hi');
+      expect(has(session, 'notes.txt')).toBe(true);
+      expect(statusesOf(events)).toEqual(['initializing', 'idle', 'running', 'idle']);
+      expect((await postJson(`${baseUrl}/api/sessions`, { skipPlan: 'yes' })).status).toBe(400);
+    });
+
+    it('refuses a Harness without plan mode, unless skipPlan is set', async () => {
+      const { baseUrl, worktreeRoot } = await startDaemon({
+        defaultHarness: { name: 'fake', spawn: { command: 'node', args: [fakeHarnessPath, '--no-plan-mode'] } },
+      });
+      const res = await postJson(`${baseUrl}/api/sessions`, {});
+      expect(res.status).toBe(502);
+      expect(await errorOf(res)).toContain('no plan mode');
+      expect(await listSessions(baseUrl)).toEqual([]);
+      expect(fs.readdirSync(worktreeRoot)).toEqual([]);
+
+      expect(await createSession(baseUrl, { skipPlan: true })).toMatchObject({ status: 'idle' });
+    });
+
+    it('waits at a Plan Checkpoint and writes only after approval', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+
+      const checkpoint = await runToCheckpoint(baseUrl, session.id, 'plan');
+      expect(checkpoint).toEqual({ id: expect.any(String), kind: 'plan', plan: expect.stringContaining('```mermaid') });
+      expect(has(session, 'planned.txt')).toBe(false);
+      expect((await postJson(`${baseUrl}/api/sessions/${session.id}/prompt`, { text: 'hi' })).status).toBe(409);
+
+      const approval = { checkpointId: checkpoint.id, decision: 'approve' };
+      const res = await resolve(baseUrl, session.id, approval);
+      expect(res.status).toBe(202);
+      expect(await res.json()).toEqual({ ok: true });
+      await waitForIdle(events);
+
+      expect(has(session, 'planned.txt')).toBe(true);
+      expect(statusesOf(events)).toEqual(['initializing', 'idle', 'planning', 'waiting', 'running', 'idle']);
+      expect(errorsOf(events)).toEqual([]);
+      const [after] = await listSessions(baseUrl);
+      expect(after.planMode).toBe(false);
+      expect(after).not.toHaveProperty('checkpoint');
+      expect((await resolve(baseUrl, session.id, approval)).status).toBe(409);
+    });
+
+    it('delivers feedback verbatim and stays in plan mode until the revised Plan is approved', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      const first = await runToCheckpoint(baseUrl, session.id, 'plan');
+
+      const feedback = '  Use *two* files\n  please ';
+      const revision = { checkpointId: first.id, decision: 'revise', feedback };
+      expect((await resolve(baseUrl, session.id, revision)).status).toBe(202);
+      const second = await waitForCheckpoint(baseUrl, session.id, first.id);
+      expect(second.plan).toContain(`Revised in plan mode: ${feedback}\n`);
+      expect(has(session, 'planned.txt')).toBe(false);
+
+      const stale = await resolve(baseUrl, session.id, { checkpointId: first.id, decision: 'approve' });
+      expect(stale.status).toBe(409);
+      expect(await errorOf(stale)).toContain('outdated');
+      expect((await listSessions(baseUrl))[0].checkpoint).toEqual(second);
+
+      await resolve(baseUrl, session.id, { checkpointId: second.id, decision: 'approve' });
+      await waitForIdle(events);
+      expect(has(session, 'planned.txt')).toBe(true);
+      expect(statusesOf(events)).toEqual([
+        'initializing',
+        'idle',
+        'planning',
+        'waiting',
+        'planning',
+        'waiting',
+        'running',
+        'idle',
+      ]);
+    });
+
+    it('stops a running Session at a new Plan before it writes more', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl, { skipPlan: true });
+
+      const { id } = await runToCheckpoint(baseUrl, session.id, 'replan');
+      expect(has(session, 'first.txt')).toBe(true);
+      expect(has(session, 'second.txt')).toBe(false);
+
+      await resolve(baseUrl, session.id, { checkpointId: id, decision: 'approve' });
+      await waitForIdle(events);
+      expect(has(session, 'second.txt')).toBe(true);
+      expect(statusesOf(events)).toEqual(['initializing', 'idle', 'running', 'waiting', 'running', 'idle']);
+    });
+
+    it('returns to plan mode to revise a Plan that arrived outside it', async () => {
+      const { baseUrl } = await startDaemon();
+      const session = await createSession(baseUrl, { skipPlan: true });
+      const first = await runToCheckpoint(baseUrl, session.id, 'replan');
+
+      await resolve(baseUrl, session.id, { checkpointId: first.id, decision: 'revise', feedback: 'smaller' });
+      const second = await waitForCheckpoint(baseUrl, session.id, first.id);
+      expect(second.plan).toContain('Revised in plan mode: smaller');
+      expect((await listSessions(baseUrl))[0].planMode).toBe(true);
+      expect(has(session, 'second.txt')).toBe(false);
+    });
+
+    it('goes back to idle when a planning turn ends without a Plan', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      await runPrompt(baseUrl, session.id, 'what does this do?');
+      expect(statusesOf(events)).toEqual(['initializing', 'idle', 'planning', 'idle']);
+      expect((await listSessions(baseUrl))[0].planMode).toBe(true);
+    });
+
+    it('follows a mode change made by the Harness', async () => {
+      const { baseUrl } = await startDaemon();
+      const session = await createSession(baseUrl, { skipPlan: true });
+      await runPrompt(baseUrl, session.id, 'enter plan mode');
+      expect((await listSessions(baseUrl))[0].planMode).toBe(true);
+      await runPrompt(baseUrl, session.id, 'enter default mode');
+      expect((await listSessions(baseUrl))[0].planMode).toBe(false);
+    });
+
+    it('validates Checkpoint requests', async () => {
+      const { baseUrl } = await startDaemon();
+      const session = await createSession(baseUrl);
+      const approve = { checkpointId: 'x', decision: 'approve' };
+      expect((await resolve(baseUrl, 'missing', approve)).status).toBe(404);
+      expect((await resolve(baseUrl, session.id, approve)).status).toBe(409);
+
+      const { id: checkpointId } = await runToCheckpoint(baseUrl, session.id, 'plan');
+      for (const body of [
+        { decision: 'approve' },
+        { checkpointId },
+        { checkpointId, decision: 'maybe' },
+        { checkpointId, decision: 'revise' },
+        { checkpointId, decision: 'revise', feedback: ' \n' },
+      ]) {
+        expect((await resolve(baseUrl, session.id, body)).status).toBe(400);
+      }
+      expect((await listSessions(baseUrl))[0].checkpoint?.id).toBe(checkpointId);
+    });
+
+    it('rejects a permission request that is not a Plan and reports it', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl, { skipPlan: true });
+      await runPrompt(baseUrl, session.id, 'permission');
+      expect(outputOf(events)).toBe('Permission: no');
+      expect(errorsOf(events)).toEqual([expect.stringContaining('rm -rf build')]);
+      expect(statusesOf(events)).not.toContain('waiting');
+    });
+
+    it('closes a Session that waits at a Checkpoint', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      await runToCheckpoint(baseUrl, session.id, 'plan');
+
+      expect((await closeSession(baseUrl, session.id)).status).toBe(204);
+      // Longer than AcpClient waits before it reports a lost Harness.
+      await new Promise((done) => setTimeout(done, 300));
+      expect(events.at(-1)).toEqual({ type: 'session:closed', sessionId: session.id });
+      expect(errorsOf(events)).toEqual([]);
+      expect(fs.existsSync(session.worktreePath)).toBe(false);
+    });
+
+    it('clears the Checkpoint when the Harness dies', async () => {
+      const { baseUrl, sessionManager } = await startDaemon();
+      const session = await createSession(baseUrl);
+      const { id } = await runToCheckpoint(baseUrl, session.id, 'plan');
+      sessionManager['sessions'].get(session.id)!.client['child']!.kill('SIGKILL');
+
+      await vi.waitFor(async () => expect((await listSessions(baseUrl))[0].status).toBe('errored'));
+      expect((await listSessions(baseUrl))[0]).not.toHaveProperty('checkpoint');
+      expect((await resolve(baseUrl, session.id, { checkpointId: id, decision: 'approve' })).status).toBe(409);
+    });
   });
 
   describe('closing a Session', () => {
@@ -314,7 +533,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
 
     it.each(['notes.txt', '.env'])('returns 409 and keeps the Session over %s until forced', async (file) => {
       const { baseUrl } = await startDaemon();
-      const session = await createSession(baseUrl);
+      const session = await createSession(baseUrl, { skipPlan: true });
       await runPrompt(baseUrl, session.id, `write ${file} secret`);
 
       expect((await closeSession(baseUrl, session.id)).status).toBe(409);
@@ -338,13 +557,13 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
       // Longer than AcpClient waits before it reports a lost Harness.
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(events.at(-1)).toEqual({ type: 'session:closed', sessionId: session.id });
-      expect(statusesOf(events)).toEqual(['initializing', 'idle', 'running']);
+      expect(statusesOf(events)).toEqual(['initializing', 'idle', 'planning']);
       expect(errorsOf(events)).toEqual([]);
     });
 
     it('keeps an unmerged commit on its branch', async () => {
       const { baseUrl, repo } = await startDaemon();
-      const session = await createSession(baseUrl);
+      const session = await createSession(baseUrl, { skipPlan: true });
       await runPrompt(baseUrl, session.id, 'write work.txt done');
       git(session.worktreePath, 'add', '.');
       git(session.worktreePath, 'commit', '-m', 'work');

@@ -7,6 +7,7 @@ import {
   type SessionInfo,
   type SessionStatus,
 } from './daemon-client';
+import { PlanView } from './PlanView';
 
 export interface AppProps {
   client: DaemonClient;
@@ -26,6 +27,8 @@ interface SessionView {
   output: string;
   error: string | null;
   draft: string;
+  /** The Checkpoint already decided here, so a repeated key cannot decide it twice. */
+  decidedId: string | null;
   /** The daemon refused to close because work would be lost; ask before forcing. */
   confirmForceClose: boolean;
 }
@@ -49,6 +52,7 @@ type Action =
   | { type: 'draft'; sessionId: string; draft: string }
   | { type: 'promptSending'; sessionId: string }
   | { type: 'promptSent'; sessionId: string; text: string }
+  | { type: 'decided'; sessionId: string; checkpointId: string | null }
   | { type: 'confirmForceClose'; sessionId: string; confirm: boolean };
 
 const initialState: State = { sessions: [], focusedId: null, closedIds: [], userSwitches: 0 };
@@ -67,7 +71,7 @@ function addSessions(state: State, infos: SessionInfo[]): State {
   const known = new Set([...state.closedIds, ...state.sessions.map(({ info }) => info.id)]);
   const added = infos
     .filter(({ id }) => !known.has(id))
-    .map((info) => ({ info, output: '', error: null, draft: '', confirmForceClose: false }));
+    .map((info) => ({ info, output: '', error: null, draft: '', decidedId: null, confirmForceClose: false }));
   const sessions = [...state.sessions, ...added].sort(
     (a, b) => Date.parse(a.info.createdAt) - Date.parse(b.info.createdAt),
   );
@@ -138,6 +142,9 @@ function reducer(state: State, action: Action): State {
       // Keep anything typed while the request was in flight.
       return patch(state, action.sessionId, ({ draft }) => (draft === action.text ? { draft: '' } : {}));
 
+    case 'decided':
+      return patch(state, action.sessionId, () => ({ decidedId: action.checkpointId }));
+
     case 'confirmForceClose':
       return patch(state, action.sessionId, () => ({ confirmForceClose: action.confirm }));
   }
@@ -150,6 +157,7 @@ function errorText(err: unknown, fallback: string): string {
 export function App({ client }: AppProps) {
   const [state, dispatch] = useReducer(reducer, initialState);
   const [newName, setNewName] = useState('');
+  const [skipPlan, setSkipPlan] = useState(false);
   const [creating, setCreating] = useState(false);
   /** Errors that belong to no Session: loading the list, or creating a Session. */
   const [appError, setAppError] = useState<string | null>(null);
@@ -158,6 +166,8 @@ export function App({ client }: AppProps) {
 
   const { sessions, focusedId, closedIds, userSwitches } = state;
   const focused = sessions.find(({ info }) => info.id === focusedId);
+  const checkpoint = focused?.info.checkpoint;
+  const undecided = checkpoint !== undefined && checkpoint.id !== focused?.decidedId;
 
   useEffect(() => {
     let active = true;
@@ -176,15 +186,24 @@ export function App({ client }: AppProps) {
     };
   }, [client]);
 
+  // No dependency list: the shortcut must always act on the Checkpoint that is on screen.
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (!e.altKey || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return;
-      e.preventDefault();
-      dispatch({ type: 'focusStep', step: e.key === 'ArrowDown' ? 1 : -1 });
+      if (!e.altKey) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        dispatch({ type: 'focusStep', step: e.key === 'ArrowDown' ? 1 : -1 });
+      }
+      // macOS types "å" for Option+A.
+      if (['a', 'å'].includes(e.key.toLowerCase()) && !e.ctrlKey && !e.metaKey && undecided) {
+        e.preventDefault();
+        // A held key must not approve a Plan that arrives while it is down.
+        if (!e.repeat) void decide('approve');
+      }
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  });
 
   useEffect(() => {
     // A closed row takes its focused button with it; do not strand keyboard users.
@@ -198,8 +217,12 @@ export function App({ client }: AppProps) {
     setAppError(null);
     setCreating(true);
     try {
-      const session = await client.createSession({ name: newName.trim() || undefined });
+      const session = await client.createSession({
+        name: newName.trim() || undefined,
+        skipPlan: skipPlan || undefined,
+      });
       dispatch({ type: 'created', session, userSwitchesAtStart: userSwitches });
+      setSkipPlan(false);
       setNewName((current) => (current === newName ? '' : current));
     } catch (err) {
       setAppError(errorText(err, 'Failed to start Session'));
@@ -222,11 +245,37 @@ export function App({ client }: AppProps) {
     }
   }
 
-  const canSend = focused?.info.status === 'idle' && focused.draft.trim() !== '';
+  const canSend = (focused?.info.status === 'idle' || undecided) && focused?.draft.trim() !== '';
+
+  /** Approve the Plan on screen, or send it back with the draft as feedback. */
+  async function decide(decision: 'approve' | 'revise') {
+    if (!focused || !checkpoint) return;
+    const sessionId = focused.info.id;
+    const checkpointId = checkpoint.id;
+    const feedback = focused.draft;
+    dispatch({ type: 'promptSending', sessionId });
+    dispatch({ type: 'decided', sessionId, checkpointId });
+    try {
+      if (decision === 'approve') {
+        await client.resolveCheckpoint(sessionId, { checkpointId, decision });
+      } else {
+        await client.resolveCheckpoint(sessionId, { checkpointId, decision, feedback });
+        dispatch({ type: 'promptSent', sessionId, text: feedback });
+      }
+    } catch (err) {
+      dispatch({ type: 'decided', sessionId, checkpointId: null });
+      dispatch({
+        type: 'session:error',
+        sessionId,
+        message: errorText(err, 'Failed to resolve the Checkpoint'),
+      });
+    }
+  }
 
   async function handleSubmitPrompt(e: FormEvent) {
     e.preventDefault();
     if (!focused || !canSend) return;
+    if (checkpoint) return decide('revise');
     const sessionId = focused.info.id;
     const text = focused.draft;
     dispatch({ type: 'promptSending', sessionId });
@@ -253,6 +302,10 @@ export function App({ client }: AppProps) {
           <button type="submit" disabled={creating}>
             New Session
           </button>
+          <label>
+            <input type="checkbox" checked={skipPlan} onChange={(e) => setSkipPlan(e.target.checked)} />
+            Skip plan
+          </label>
         </form>
         {appError && (
           <p role="alert" className="error">
@@ -272,7 +325,10 @@ export function App({ client }: AppProps) {
                     onClick={() => dispatch({ type: 'focus', sessionId: info.id })}
                   >
                     <strong>{info.name}</strong>
-                    <span className={`status status-${info.status}`}>{STATUS_LABELS[info.status]}</span>
+                    <span className="session-state">
+                      <span className={`status status-${info.status}`}>{STATUS_LABELS[info.status]}</span>
+                      {info.status === 'idle' && info.planMode && <span className="badge">Plan mode</span>}
+                    </span>
                     <span className="meta">{info.harness}</span>
                     <span className="meta">{info.branch}</span>
                   </button>
@@ -327,6 +383,8 @@ export function App({ client }: AppProps) {
             <pre data-testid="session-output" className="output">
               {focused.output}
             </pre>
+            {/* Keyed, so that a revised Plan starts scrolled to its top. */}
+            {checkpoint?.kind === 'plan' && <PlanView key={checkpoint.id} plan={checkpoint.plan} />}
             {focused.error && (
               <p role="alert" className="error">
                 {focused.error}
@@ -336,16 +394,32 @@ export function App({ client }: AppProps) {
             <form className="prompt" onSubmit={handleSubmitPrompt}>
               <input
                 ref={promptRef}
-                aria-label="Prompt"
-                placeholder="Send a prompt..."
+                aria-label={checkpoint ? 'Feedback on the Plan' : 'Prompt'}
+                placeholder={checkpoint ? 'Say what to change...' : 'Send a prompt...'}
                 value={focused.draft}
                 onChange={(e) =>
                   dispatch({ type: 'draft', sessionId: focused.info.id, draft: e.target.value })
                 }
               />
               <button type="submit" disabled={!canSend}>
-                Send
+                {checkpoint ? 'Request changes' : 'Send'}
               </button>
+              {checkpoint && (
+                <button
+                  type="button"
+                  className="primary"
+                  aria-keyshortcuts="Alt+A"
+                  title="Alt+A"
+                  disabled={!undecided}
+                  onClick={() => {
+                    // This button goes away with the Checkpoint; do not strand keyboard users.
+                    promptRef.current?.focus();
+                    void decide('approve');
+                  }}
+                >
+                  Approve Plan
+                </button>
+              )}
             </form>
           </>
         ) : (

@@ -8,11 +8,27 @@ import {
   ndJsonStream,
   PROTOCOL_VERSION,
   type ClientConnection,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
+  type SessionModeState,
 } from '@agentclientprotocol/sdk';
 import type { HarnessSpawnConfig } from './types.ts';
 
 export type AcpUpdateListener = (text: string) => void;
 export type AcpCloseListener = (error?: Error) => void;
+export type AcpModeListener = (modeId: string) => void;
+
+export interface PermissionRequest {
+  title: string;
+  /** The Markdown Plan, when the Harness asks to leave plan mode. Unset for any other request. */
+  plan?: string;
+}
+
+/** Never `allow_always`: one approval must not stop later Plans from reaching the user. */
+export type PermissionDecision = 'allow_once' | 'reject_once';
+export type PermissionHandler = (
+  request: PermissionRequest,
+) => PermissionDecision | Promise<PermissionDecision>;
 
 export interface AcpClientOptions {
   startupTimeoutMs?: number;
@@ -21,6 +37,16 @@ export interface AcpClientOptions {
 const STDERR_TAIL_CHARS = 2048;
 const EXIT_DETAILS_GRACE_MS = 250;
 const SIGKILL_AFTER_MS = 2000;
+const CANCELLED: RequestPermissionResponse = { outcome: { outcome: 'cancelled' } };
+
+function planOf({ toolCall, options }: RequestPermissionRequest): string | undefined {
+  // Without `allow_once` the user could not approve the Plan, so it is no Checkpoint.
+  if (toolCall.kind !== 'switch_mode' || !options.some(({ kind }) => kind === 'allow_once')) return;
+  const text = (toolCall.content ?? [])
+    .flatMap((item) => (item.type === 'content' && item.content.type === 'text' ? [item.content.text] : []))
+    .join('\n\n');
+  return text.trim() ? text : undefined;
+}
 
 /** ACP v1 client for one Harness child process, over stdio. */
 export class AcpClient {
@@ -28,6 +54,8 @@ export class AcpClient {
   private readonly startupTimeoutMs: number;
   private readonly updateListeners = new Set<AcpUpdateListener>();
   private readonly closeListeners = new Set<AcpCloseListener>();
+  private readonly modeListeners = new Set<AcpModeListener>();
+  private permissionHandler?: PermissionHandler;
   private child?: ChildProcess;
   private connection?: ClientConnection;
   /** Resolves with how the process ended, or why it never started. */
@@ -70,21 +98,34 @@ export class AcpClient {
   }
 
   /**
-   * Call ACP `session/new` for `cwd` and return the Harness's `acpSessionId`.
+   * Call ACP `session/new` for `cwd` and return the Harness's session id, and its modes if it has any.
    * Leaves no process behind on failure.
    */
-  async newSession(cwd: string): Promise<string> {
+  async newSession(cwd: string): Promise<{ sessionId: string; modes?: SessionModeState }> {
     const connection = this.requireConnection();
     try {
-      const { sessionId } = await this.withStartupTimeout(
+      const { sessionId, modes } = await this.withStartupTimeout(
         connection.agent.request(methods.agent.session.new, { cwd, mcpServers: [] }),
         'create a session',
       );
-      return sessionId;
+      return { sessionId, modes: modes ?? undefined };
     } catch (err) {
       await this.close();
       throw err;
     }
+  }
+
+  /** Switch the session mode. ACP may replace modes with config options; keep that change in here. */
+  async setMode(acpSessionId: string, modeId: string): Promise<void> {
+    await this.withStartupTimeout(
+      this.requireConnection().agent.request(methods.agent.session.setMode, {
+        sessionId: acpSessionId,
+        modeId,
+      }),
+      `switch to ${modeId} mode`,
+    );
+    // Claude's adapter does not send `current_mode_update` for a mode the client asked for.
+    this.notifyMode(modeId);
   }
 
   /** Send a user-authored prompt turn via ACP `session/prompt`. Resolves when the turn ends. */
@@ -103,6 +144,22 @@ export class AcpClient {
     return () => {
       this.updateListeners.delete(listener);
     };
+  }
+
+  /** Register a listener for mode changes, made by `setMode` or by the Harness itself. */
+  onModeChange(listener: AcpModeListener): () => void {
+    this.modeListeners.add(listener);
+    return () => {
+      this.modeListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Set the one handler that decides permission requests. The Harness waits until it settles.
+   * Without a handler, or when the connection goes away first, the request is cancelled.
+   */
+  onPermissionRequest(handler: PermissionHandler): void {
+    this.permissionHandler = handler;
   }
 
   /** Register a listener that fires once if the Harness goes away without `close()`. */
@@ -145,9 +202,13 @@ export class AcpClient {
 
     const connection = client({ name: 'reticle' })
       .onNotification(methods.client.session.update, ({ params: { update } }) => {
+        if (update.sessionUpdate === 'current_mode_update') this.notifyMode(update.currentModeId);
         if (update.sessionUpdate !== 'agent_message_chunk' || update.content.type !== 'text') return;
         for (const listener of this.updateListeners) listener(update.content.text);
       })
+      .onRequest(methods.client.session.requestPermission, ({ params, signal }) =>
+        this.decidePermission(params, signal),
+      )
       .connect(
         ndJsonStream(
           Writable.toWeb(child.stdin),
@@ -162,6 +223,30 @@ export class AcpClient {
       once(child.stderr, 'close').catch(() => {}),
     );
     return connection;
+  }
+
+  private notifyMode(modeId: string): void {
+    for (const listener of this.modeListeners) listener(modeId);
+  }
+
+  private async decidePermission(
+    request: RequestPermissionRequest,
+    signal: AbortSignal,
+  ): Promise<RequestPermissionResponse> {
+    if (!this.permissionHandler || signal.aborted) return CANCELLED;
+    // Aborts when the Harness withdraws the request or the connection closes.
+    const aborted = new Promise<undefined>((resolve) => {
+      signal.addEventListener('abort', () => resolve(undefined), { once: true });
+    });
+    const decision = await Promise.race([
+      this.permissionHandler({
+        title: request.toolCall.title ?? request.toolCall.kind ?? 'unknown action',
+        plan: planOf(request),
+      }),
+      aborted,
+    ]);
+    const option = request.options.find(({ kind }) => kind === decision);
+    return option ? { outcome: { outcome: 'selected', optionId: option.optionId } } : CANCELLED;
   }
 
   private async watchDisconnect(
