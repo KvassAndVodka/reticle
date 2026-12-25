@@ -1,5 +1,8 @@
+import os from 'node:os';
+import path from 'node:path';
 import { createDaemonServer } from './server.ts';
 import { SessionManager } from './session-state.ts';
+import { WorktreeManager } from './worktree-manager.ts';
 
 const host = process.env.RETICLE_HOST ?? '127.0.0.1';
 const port = Number(process.env.RETICLE_PORT ?? '4321');
@@ -10,8 +13,10 @@ const daemon = createDaemonServer({
   port,
   authToken,
   // npm runs workspace scripts inside the package; INIT_CWD is where the user ran npm.
-  defaultCwd: process.env.INIT_CWD ?? process.cwd(),
-  sessionManager: new SessionManager(),
+  defaultRepoPath: process.env.INIT_CWD ?? process.cwd(),
+  sessionManager: new SessionManager(
+    new WorktreeManager(path.join(os.homedir(), '.reticle', 'worktrees')),
+  ),
   defaultHarness: {
     name: 'claude-code',
     spawn: { command: 'claude-agent-acp' },

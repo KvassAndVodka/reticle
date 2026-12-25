@@ -1,9 +1,12 @@
-export type SessionStatus = 'initializing' | 'idle' | 'running' | 'errored';
+export type SessionStatus = 'initializing' | 'planning' | 'running' | 'waiting' | 'idle' | 'errored';
 
 export interface SessionInfo {
   id: string;
+  name: string;
   harness: string;
-  cwd: string;
+  repoPath: string;
+  branch: string;
+  worktreePath: string;
   status: SessionStatus;
   acpSessionId?: string;
   createdAt: string;
@@ -12,20 +15,36 @@ export interface SessionInfo {
 export type DaemonEvent =
   | { type: 'session:status'; session: SessionInfo }
   | { type: 'session:chunk'; sessionId: string; text: string }
-  | { type: 'session:error'; sessionId: string; message: string };
+  | { type: 'session:error'; sessionId: string; message: string }
+  | { type: 'session:closed'; sessionId: string };
 
 export interface DaemonClient {
   listSessions(): Promise<SessionInfo[]>;
-  createSession(input: { cwd?: string }): Promise<SessionInfo>;
+  createSession(input: { repoPath?: string; name?: string }): Promise<SessionInfo>;
+  /** Rejects with status 409 when closing would lose work and `force` is not set. */
+  closeSession(sessionId: string, options?: { force?: boolean }): Promise<void>;
   sendPrompt(sessionId: string, text: string): Promise<void>;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
 
+/** A non-OK response from the daemon. */
+export class DaemonRequestError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'DaemonRequestError';
+    this.status = status;
+  }
+}
+
 /** The daemon's `{ error }` message, or `fallback (status)` when the body has none. */
-async function responseError(res: Response, fallback: string): Promise<Error> {
+async function responseError(res: Response, fallback: string): Promise<DaemonRequestError> {
   const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
   const message = body?.error;
-  return new Error(typeof message === 'string' && message ? message : `${fallback} (${res.status})`);
+  return new DaemonRequestError(
+    typeof message === 'string' && message ? message : `${fallback} (${res.status})`,
+    res.status,
+  );
 }
 
 export function createBrowserDaemonClient(baseUrl = ''): DaemonClient {
@@ -45,6 +64,13 @@ export function createBrowserDaemonClient(baseUrl = ''): DaemonClient {
       if (!res.ok) throw await responseError(res, 'Failed to create session');
       const data = (await res.json()) as { session: SessionInfo };
       return data.session;
+    },
+    async closeSession(sessionId, { force = false } = {}) {
+      const query = force ? '?force=true' : '';
+      const res = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}${query}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) throw await responseError(res, 'Failed to close session');
     },
     async sendPrompt(sessionId, text) {
       const res = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/prompt`, {

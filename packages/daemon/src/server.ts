@@ -2,15 +2,21 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
-import { SessionNotFoundError, SessionStateError, type SessionManager } from './session-state.ts';
-import type { HarnessSpawnConfig, SessionInfo } from './types.ts';
+import {
+  HarnessStartError,
+  SessionNotFoundError,
+  SessionStateError,
+  type SessionManager,
+} from './session-state.ts';
+import type { HarnessSpawnConfig } from './types.ts';
+import { DirtyWorktreeError, InvalidRepositoryError } from './worktree-manager.ts';
 
 export interface DaemonServerOptions {
   host?: string;
   port?: number;
   authToken?: string;
-  /** Working directory for Sessions created without a `cwd`. */
-  defaultCwd?: string;
+  /** Repository for Sessions created without a `repoPath`. */
+  defaultRepoPath: string;
   sessionManager: SessionManager;
   defaultHarness: {
     name: string;
@@ -64,9 +70,10 @@ function errorMessage(err: unknown): string {
 }
 
 function errorStatus(err: unknown): number {
-  if (err instanceof BadRequestError) return 400;
+  if (err instanceof BadRequestError || err instanceof InvalidRepositoryError) return 400;
   if (err instanceof SessionNotFoundError) return 404;
-  if (err instanceof SessionStateError) return 409;
+  if (err instanceof SessionStateError || err instanceof DirtyWorktreeError) return 409;
+  if (err instanceof HarnessStartError) return 502;
   return 500;
 }
 
@@ -155,23 +162,22 @@ export function createDaemonServer(options: DaemonServerOptions) {
 
       if (method === 'POST' && url.pathname === '/api/sessions') {
         const body = await readJsonBody(req);
-        const cwd =
-          typeof body.cwd === 'string' && body.cwd.trim()
-            ? body.cwd.trim()
-            : (options.defaultCwd ?? process.cwd());
-
-        let session: SessionInfo;
-        try {
-          session = await options.sessionManager.createSession({
-            harness: options.defaultHarness.name,
-            cwd,
-            spawn: options.defaultHarness.spawn,
-          });
-        } catch (err) {
-          sendJson(res, 502, { error: errorMessage(err) });
-          return;
-        }
+        const repoPath = typeof body.repoPath === 'string' ? body.repoPath.trim() : '';
+        const session = await options.sessionManager.createSession({
+          harness: options.defaultHarness.name,
+          repoPath: repoPath || options.defaultRepoPath,
+          name: typeof body.name === 'string' ? body.name : undefined,
+          spawn: options.defaultHarness.spawn,
+        });
         sendJson(res, 201, { session });
+        return;
+      }
+
+      const sessionMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)$/);
+      if (method === 'DELETE' && sessionMatch) {
+        const force = url.searchParams.get('force') === 'true';
+        await options.sessionManager.closeSession(sessionMatch[1], { force });
+        res.writeHead(204).end();
         return;
       }
 

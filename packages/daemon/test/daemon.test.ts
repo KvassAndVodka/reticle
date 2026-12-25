@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +7,8 @@ import { WebSocket } from 'ws';
 import { createDaemonServer, type DaemonServerOptions } from '../src/server.ts';
 import { SessionManager } from '../src/session-state.ts';
 import type { DaemonEvent, SessionInfo } from '../src/types.ts';
+import { DirtyWorktreeError, WorktreeManager } from '../src/worktree-manager.ts';
+import { createTempDir, createTempRepo, createUnbornRepo, git } from './git-repo.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fakeHarnessPath = path.join(__dirname, 'fixtures', 'fake-acp-harness.mjs');
@@ -21,14 +24,27 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
   });
 
   async function startDaemon(overrides: Partial<DaemonServerOptions> = {}) {
+    const repo = createTempRepo();
+    const worktreeRoot = createTempDir();
+    const worktreeManager = new WorktreeManager(worktreeRoot);
+    const sessionManager = new SessionManager(worktreeManager);
     const daemon = createDaemonServer({
-      sessionManager: new SessionManager(),
+      sessionManager,
       defaultHarness,
+      defaultRepoPath: repo,
       ...overrides,
     });
     runningDaemons.push(daemon);
     const { port } = await daemon.start();
-    return { port, baseUrl: `http://127.0.0.1:${port}`, wsUrl: `ws://127.0.0.1:${port}/ws` };
+    return {
+      port,
+      baseUrl: `http://127.0.0.1:${port}`,
+      wsUrl: `ws://127.0.0.1:${port}/ws`,
+      repo,
+      worktreeRoot,
+      worktreeManager,
+      sessionManager,
+    };
   }
 
   async function openWs(url: string, options?: { headers?: Record<string, string>; origin?: string }) {
@@ -56,6 +72,23 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     return ((await res.json()) as { session: SessionInfo }).session;
   }
 
+  async function listSessions(baseUrl: string): Promise<SessionInfo[]> {
+    return ((await (await fetch(`${baseUrl}/api/sessions`)).json()) as { sessions: SessionInfo[] }).sessions;
+  }
+
+  /** Send a prompt and wait until its turn ends. */
+  async function runPrompt(baseUrl: string, sessionId: string, text: string): Promise<void> {
+    expect((await postJson(`${baseUrl}/api/sessions/${sessionId}/prompt`, { text })).status).toBe(202);
+    await vi.waitFor(async () => {
+      const session = (await listSessions(baseUrl)).find(({ id }) => id === sessionId);
+      expect(session?.status).toBe('idle');
+    });
+  }
+
+  function closeSession(baseUrl: string, sessionId: string, query = ''): Promise<Response> {
+    return fetch(`${baseUrl}/api/sessions/${sessionId}${query}`, { method: 'DELETE' });
+  }
+
   async function errorOf(res: Response): Promise<string> {
     return ((await res.json()) as { error: string }).error;
   }
@@ -66,13 +99,20 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     events.flatMap((e) => (e.type === 'session:chunk' ? [e.text] : [])).join('');
   const errorsOf = (events: DaemonEvent[]) =>
     events.flatMap((e) => (e.type === 'session:error' ? [e.message] : []));
+  const closedOf = (events: DaemonEvent[]) =>
+    events.flatMap((e) => (e.type === 'session:closed' ? [e.sessionId] : []));
 
   describe('non-localhost binding', () => {
     const remote = { host: '0.0.0.0', authToken: 'secret-token' };
 
     it('requires bearer token auth over HTTP', async () => {
       expect(() =>
-        createDaemonServer({ host: '0.0.0.0', sessionManager: new SessionManager(), defaultHarness }),
+        createDaemonServer({
+          host: '0.0.0.0',
+          sessionManager: new SessionManager(new WorktreeManager('/unused')),
+          defaultHarness,
+          defaultRepoPath: '/unused',
+        }),
       ).toThrow(/authToken/i);
 
       const { baseUrl } = await startDaemon(remote);
@@ -151,11 +191,19 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
   });
 
   it('starts a Session against the fake ACP Harness and streams prompt output over WebSocket', async () => {
-    const { baseUrl, wsUrl } = await startDaemon({ defaultCwd: '/tmp' });
+    const { baseUrl, wsUrl, repo, worktreeRoot } = await startDaemon();
     const { events } = await openWs(wsUrl);
 
-    const session = await createSession(baseUrl, { harness: 'mislabeled' });
-    expect(session).toMatchObject({ harness: 'fake', cwd: '/tmp', status: 'idle' });
+    const session = await createSession(baseUrl, { harness: 'mislabeled', name: ' Fix login ' });
+    const id8 = session.id.slice(0, 8);
+    expect(session).toMatchObject({
+      name: 'Fix login',
+      harness: 'fake',
+      repoPath: repo,
+      branch: `reticle/fix-login-${id8}`,
+      worktreePath: path.join(worktreeRoot, `my-repo-${id8}`),
+      status: 'idle',
+    });
 
     const promptRes = await postJson(`${baseUrl}/api/sessions/${session.id}/prompt`, {
       text: 'hello reticle',
@@ -206,15 +254,159 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     expect((await postJson(promptUrl, { text: 'hi' })).status).toBe(409);
   });
 
-  it('returns 502 and keeps an errored Session when the Harness cannot start', async () => {
-    const { baseUrl } = await startDaemon({
+  it('returns 502 and leaves nothing behind when the Harness cannot start', async () => {
+    const { baseUrl, wsUrl, repo, worktreeRoot } = await startDaemon({
       defaultHarness: { name: 'missing', spawn: { command: 'reticle-no-such-command' } },
     });
+    const { events } = await openWs(wsUrl);
     const res = await postJson(`${baseUrl}/api/sessions`, {});
     expect(res.status).toBe(502);
     expect(await errorOf(res)).toContain('ENOENT');
 
-    const list = (await (await fetch(`${baseUrl}/api/sessions`)).json()) as { sessions: SessionInfo[] };
-    expect(list.sessions.map((s) => s.status)).toEqual(['errored']);
+    expect(await listSessions(baseUrl)).toEqual([]);
+    expect(fs.readdirSync(worktreeRoot)).toEqual([]);
+    expect(git(repo, 'branch', '--list', 'reticle/*')).toBe('');
+    await vi.waitFor(() => expect(closedOf(events)).toHaveLength(1));
+    expect(statusesOf(events)).toEqual(['initializing']);
+  });
+
+  it('returns 400 for a directory outside git and for a repository without commits', async () => {
+    const { baseUrl } = await startDaemon();
+    for (const repoPath of [createTempDir(), createUnbornRepo()]) {
+      expect((await postJson(`${baseUrl}/api/sessions`, { repoPath })).status).toBe(400);
+    }
+    expect(await listSessions(baseUrl)).toEqual([]);
+  });
+
+  it('isolates parallel Sessions that write the same file in the same repository', async () => {
+    const { baseUrl, repo } = await startDaemon();
+    const contents = ['one', 'two', 'three'];
+    const sessions = await Promise.all(contents.map(() => createSession(baseUrl)));
+    expect(new Set(sessions.map((s) => s.worktreePath)).size).toBe(3);
+    expect(new Set(sessions.map((s) => s.branch)).size).toBe(3);
+
+    await Promise.all(sessions.map((s, i) => runPrompt(baseUrl, s.id, `write README.md ${contents[i]}`)));
+
+    expect(
+      sessions.map((s) => fs.readFileSync(path.join(s.worktreePath, 'README.md'), 'utf8')),
+    ).toEqual(contents);
+    expect(fs.readFileSync(path.join(repo, 'README.md'), 'utf8')).toBe('original\n');
+    expect(git(repo, 'status', '--porcelain')).toBe('');
+    expect(git(repo, 'branch', '--show-current')).toBe('main');
+  });
+
+  describe('closing a Session', () => {
+    it('removes a clean worktree and its merged branch', async () => {
+      const { baseUrl, wsUrl, repo } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+
+      const res = await closeSession(baseUrl, session.id);
+      expect(res.status).toBe(204);
+      expect(await res.text()).toBe('');
+
+      expect(await listSessions(baseUrl)).toEqual([]);
+      expect(fs.existsSync(session.worktreePath)).toBe(false);
+      expect(git(repo, 'branch', '--list', 'reticle/*')).toBe('');
+      await vi.waitFor(() => expect(closedOf(events)).toEqual([session.id]));
+      expect((await closeSession(baseUrl, session.id)).status).toBe(404);
+    });
+
+    it.each(['notes.txt', '.env'])('returns 409 and keeps the Session over %s until forced', async (file) => {
+      const { baseUrl } = await startDaemon();
+      const session = await createSession(baseUrl);
+      await runPrompt(baseUrl, session.id, `write ${file} secret`);
+
+      expect((await closeSession(baseUrl, session.id)).status).toBe(409);
+      expect((await closeSession(baseUrl, session.id, '?force=1')).status).toBe(409);
+      expect(fs.readFileSync(path.join(session.worktreePath, file), 'utf8')).toBe('secret');
+      // The Harness still works.
+      await runPrompt(baseUrl, session.id, 'still there?');
+
+      expect((await closeSession(baseUrl, session.id, '?force=true')).status).toBe(204);
+      expect(fs.existsSync(session.worktreePath)).toBe(false);
+    });
+
+    it('closes a running Session without reporting an error', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      await postJson(`${baseUrl}/api/sessions/${session.id}/prompt`, { text: 'hang' });
+
+      expect((await closeSession(baseUrl, session.id)).status).toBe(204);
+      await vi.waitFor(() => expect(closedOf(events)).toEqual([session.id]));
+      // Longer than AcpClient waits before it reports a lost Harness.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(events.at(-1)).toEqual({ type: 'session:closed', sessionId: session.id });
+      expect(statusesOf(events)).toEqual(['initializing', 'idle', 'running']);
+      expect(errorsOf(events)).toEqual([]);
+    });
+
+    it('keeps an unmerged commit on its branch', async () => {
+      const { baseUrl, repo } = await startDaemon();
+      const session = await createSession(baseUrl);
+      await runPrompt(baseUrl, session.id, 'write work.txt done');
+      git(session.worktreePath, 'add', '.');
+      git(session.worktreePath, 'commit', '-m', 'work');
+
+      expect((await closeSession(baseUrl, session.id)).status).toBe(204);
+      expect(fs.existsSync(session.worktreePath)).toBe(false);
+      expect(git(repo, 'show', `${session.branch}:work.txt`)).toBe('done');
+    });
+
+    it('keeps an errored Session when the worktree becomes dirty after the check', async () => {
+      const { baseUrl, worktreeManager } = await startDaemon();
+      const session = await createSession(baseUrl);
+      vi.spyOn(worktreeManager, 'removeWorktree').mockRejectedValueOnce(new DirtyWorktreeError('late write'));
+
+      expect((await closeSession(baseUrl, session.id)).status).toBe(409);
+      expect(await listSessions(baseUrl)).toMatchObject([{ id: session.id, status: 'errored' }]);
+      expect((await closeSession(baseUrl, session.id, '?force=true')).status).toBe(204);
+    });
+
+    it('returns 409 while the Session is initializing or already closing', async () => {
+      const { baseUrl, sessionManager } = await startDaemon();
+      const duringStartup = new Promise<Response>((resolve) => {
+        sessionManager.onEvent((event) => {
+          if (event.type === 'session:status' && event.session.status === 'initializing') {
+            resolve(closeSession(baseUrl, event.session.id, '?force=true'));
+          }
+        });
+      });
+      const session = await createSession(baseUrl);
+      expect((await duringStartup).status).toBe(409);
+
+      const closes = await Promise.all([
+        closeSession(baseUrl, session.id, '?force=true'),
+        closeSession(baseUrl, session.id, '?force=true'),
+      ]);
+      expect(closes.map((res) => res.status).sort()).toEqual([204, 409]);
+    });
+  });
+
+  describe('daemon shutdown', () => {
+    it('stops the Harness and keeps the worktree', async () => {
+      const { baseUrl, sessionManager } = await startDaemon();
+      const session = await createSession(baseUrl);
+      const { pid } = sessionManager['sessions'].get(session.id)!.client['child']!;
+
+      await sessionManager.closeAll();
+      expect(() => process.kill(pid!, 0)).toThrow('ESRCH');
+      expect(fs.existsSync(session.worktreePath)).toBe(true);
+    });
+
+    it('removes a worktree whose creation was still in progress', async () => {
+      const { sessionManager, repo, worktreeRoot } = await startDaemon();
+      const created = sessionManager.createSession({
+        harness: 'fake',
+        repoPath: repo,
+        spawn: defaultHarness.spawn,
+      });
+      await Promise.all([
+        expect(created).rejects.toThrow('Daemon is shutting down'),
+        sessionManager.closeAll(),
+      ]);
+      expect(fs.readdirSync(worktreeRoot)).toEqual([]);
+    });
   });
 });

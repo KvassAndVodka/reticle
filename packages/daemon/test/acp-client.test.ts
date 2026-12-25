@@ -36,6 +36,14 @@ it('rejects a Harness that speaks another protocol version', async () => {
   await expect(client.start()).rejects.toThrow('protocol version 2');
 });
 
+it('runs the Harness process in the configured cwd', async () => {
+  const client = new AcpClient({
+    ...nodeScript("console.error('cwd=' + process.cwd()); process.exitCode = 1"),
+    cwd: '/',
+  });
+  await expect(client.start()).rejects.toThrow(/cwd=\/$/);
+});
+
 it('reports exit code and stderr on startup failure, and hides RETICLE_TOKEN from the Harness', async () => {
   vi.stubEnv('RETICLE_TOKEN', 'secret-token');
   const client = new AcpClient(

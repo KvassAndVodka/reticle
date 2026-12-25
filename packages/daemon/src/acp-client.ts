@@ -126,6 +126,7 @@ export class AcpClient {
     const child = spawn(this.config.command, this.config.args ?? [], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env,
+      cwd: this.config.cwd,
     });
     this.child = child;
     this.exited = new Promise((resolve) => {
