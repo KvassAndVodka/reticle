@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { AcpClient, type PermissionDecision, type PermissionRequest } from './acp-client.ts';
-import type { DaemonEvent, HarnessSpawnConfig, SessionInfo, SessionStatus } from './types.ts';
+import type { Checkpoint, DaemonEvent, HarnessSpawnConfig, SessionInfo, SessionStatus } from './types.ts';
 import type { Worktree, WorktreeManager } from './worktree-manager.ts';
 
 export type DaemonEventListener = (event: DaemonEvent) => void;
@@ -15,7 +15,7 @@ export interface CreateSessionInput {
 }
 
 export type CheckpointResolution = { checkpointId: string } & (
-  | { decision: 'approve' }
+  | { decision: 'approve' | 'reject' }
   | { decision: 'revise'; feedback: string }
 );
 
@@ -27,7 +27,7 @@ export class SessionNotFoundError extends Error {
 }
 
 export class SessionStateError extends Error {
-  constructor(action: string, status: SessionStatus | 'closing') {
+  constructor(action: string, status: SessionStatus | 'closing' | 'interrupting') {
     super(`Session cannot ${action} while ${status}`);
     this.name = 'SessionStateError';
   }
@@ -41,19 +41,42 @@ export class HarnessStartError extends Error {
   }
 }
 
+export interface SessionManagerOptions {
+  /** How long a Harness can take to end an interrupted turn before it is killed. */
+  cancelTimeoutMs?: number;
+}
+
+interface PendingRequest {
+  checkpoint: Checkpoint;
+  decide: (decision: PermissionDecision) => void;
+}
+
+interface NextPrompt {
+  text: string;
+  /** Feedback on a Plan: enter plan mode first, also when the Plan arrived outside it. */
+  revisesPlan: boolean;
+}
+
 interface TrackedSession {
   info: SessionInfo;
   client: AcpClient;
   /** Set while the user closes the Session. Its Harness going away is then not an error. */
   closing: boolean;
-  /** Answers the permission request behind `info.checkpoint`. */
-  decide?: (decision: PermissionDecision) => void;
-  /** Sent as the next prompt when the turn with the rejected Plan ends. */
-  feedback?: string;
+  /** Permission requests that wait for the user, oldest first. `info.checkpoint` is the first. */
+  pending: PendingRequest[];
+  /** Sent when the current turn ends: feedback on a Plan, or a text Interjection. */
+  nextPrompt?: NextPrompt;
+  /** Runs while `info.interrupting` is set. */
+  cancelTimer?: NodeJS.Timeout;
 }
 
 function toError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err));
+}
+
+/** The status of a Session whose Harness works on a turn. */
+function activeStatus({ planMode }: SessionInfo): SessionStatus {
+  return planMode ? 'planning' : 'running';
 }
 
 /**
@@ -64,18 +87,20 @@ function toError(err: unknown): Error {
  *
  * - `initializing` -> `idle`
  * - `idle` -> `planning` (in plan mode) or `running`, and back when the turn ends
- * - `planning` or `running` -> `waiting` when a Plan arrives
- * - `waiting` -> `running` (approved) or `planning` (sent back with feedback)
+ * - `planning` or `running` -> `waiting` when a Plan or a permission request arrives
+ * - `waiting` -> `planning` or `running` when no request is left to decide, or on an interrupt
  * - any -> `errored`, which is terminal
  */
 export class SessionManager {
   private readonly worktreeManager: WorktreeManager;
   private readonly listeners = new Set<DaemonEventListener>();
   private readonly sessions = new Map<string, TrackedSession>();
+  private readonly cancelTimeoutMs: number;
   private closed = false;
 
-  constructor(worktreeManager: WorktreeManager) {
+  constructor(worktreeManager: WorktreeManager, options: SessionManagerOptions = {}) {
     this.worktreeManager = worktreeManager;
+    this.cancelTimeoutMs = options.cancelTimeoutMs ?? 45_000;
   }
 
   onEvent(listener: DaemonEventListener): () => void {
@@ -127,12 +152,12 @@ export class SessionManager {
       createdAt: new Date().toISOString(),
     };
     const client = new AcpClient({ ...input.spawn, cwd: worktree.worktreePath });
-    const session: TrackedSession = { info, client, closing: false };
+    const session: TrackedSession = { info, client, closing: false, pending: [] };
     // Track before the next await so closeAll() can always reach the child process.
     this.sessions.set(id, session);
     client.onUpdate((text) => this.emit({ type: 'session:chunk', sessionId: id, text }));
     client.onModeChange((modeId) => this.setPlanMode(session, modeId === 'plan'));
-    client.onPermissionRequest((request) => this.handlePermission(session, request));
+    client.onPermissionRequest((request, signal) => this.handlePermission(session, request, signal));
     this.emit({ type: 'session:status', session: { ...info } });
 
     try {
@@ -167,34 +192,72 @@ export class SessionManager {
       throw new SessionStateError('take a prompt', info.status);
     }
 
-    this.setStatus(session, info.planMode ? 'planning' : 'running');
+    this.setStatus(session, activeStatus(info));
     void this.runTurns(session, info.acpSessionId, text);
   }
 
   /**
-   * Approve the Plan a Session waits on, or send it back with feedback.
-   * Validates synchronously; the outcome arrives through events.
+   * Decide the Checkpoint a Session waits at: approve or revise a Plan, approve or reject a
+   * permission request. Validates synchronously; the outcome arrives through events.
    */
   resolveCheckpoint(sessionId: string, resolution: CheckpointResolution): void {
     const session = this.requireSession(sessionId);
-    const { info, decide } = session;
+    const { info, pending } = session;
     if (session.closing) throw new SessionStateError('resolve a Checkpoint', 'closing');
-    if (!info.checkpoint || !decide) throw new SessionStateError('resolve a Checkpoint', info.status);
-    if (info.checkpoint.id !== resolution.checkpointId) {
+    const [head] = pending;
+    if (!head) throw new SessionStateError('resolve a Checkpoint', info.status);
+    const { id, kind } = head.checkpoint;
+    if (id !== resolution.checkpointId) {
       throw new SessionStateError('resolve an outdated Checkpoint', info.status);
     }
-
-    // Taken here, because leaving `waiting` rejects a request that still has no decision.
-    session.decide = undefined;
-    if (resolution.decision === 'approve') {
-      info.planMode = false;
-      this.setStatus(session, 'running');
-      decide('allow_once');
-    } else {
-      session.feedback = resolution.feedback;
-      this.setStatus(session, 'planning');
-      decide('reject_once');
+    if (resolution.decision === (kind === 'plan' ? 'reject' : 'revise')) {
+      throw new SessionStateError(`${resolution.decision} a ${kind} Checkpoint`, info.status);
     }
+
+    pending.shift();
+    if (kind === 'plan' && resolution.decision === 'approve') info.planMode = false;
+    if (resolution.decision === 'revise') {
+      session.nextPrompt = { text: resolution.feedback, revisesPlan: true };
+    }
+    this.showNextCheckpoint(session);
+    head.decide(resolution.decision === 'approve' ? 'allow_once' : 'reject_once');
+  }
+
+  /**
+   * Stop the current turn, then send `text` as the next prompt, or go `idle` without it.
+   * An idle Session takes `text` as a normal prompt.
+   * Validates synchronously; the outcome arrives through events.
+   */
+  interject(sessionId: string, text?: string): void {
+    const session = this.requireSession(sessionId);
+    const { info, client } = session;
+    if (session.closing) throw new SessionStateError('take an Interjection', 'closing');
+    if (info.status === 'initializing' || info.status === 'errored' || !info.acpSessionId) {
+      throw new SessionStateError('take an Interjection', info.status);
+    }
+    if (info.status === 'idle') {
+      if (text !== undefined) this.sendPrompt(sessionId, text);
+      return;
+    }
+    if (info.interrupting && text !== undefined && session.nextPrompt) {
+      throw new SessionStateError('take another Interjection', 'interrupting');
+    }
+
+    // Replaces feedback that is still queued, but the Plan it was about stays unapproved.
+    const revisesPlan = session.nextPrompt?.revisesPlan ?? false;
+    session.nextPrompt = text === undefined ? undefined : { text, revisesPlan };
+    if (info.interrupting) return;
+
+    info.interrupting = true;
+    session.cancelTimer = setTimeout(
+      () => this.fail(session, new Error(`Harness did not stop within ${this.cancelTimeoutMs}ms`)),
+      this.cancelTimeoutMs,
+    );
+    // Before the answers below, so that the Harness does not go on when it gets them.
+    // onClose reports a lost connection.
+    client.cancel(info.acpSessionId).catch(() => {});
+    for (const { decide } of session.pending.splice(0)) decide('cancelled');
+    this.setStatus(session, activeStatus(info));
   }
 
   /**
@@ -217,6 +280,7 @@ export class SessionManager {
     }
 
     session.closing = true;
+    this.takeNextPrompt(session);
     try {
       await client.close();
       await this.worktreeManager.removeWorktree({
@@ -261,15 +325,18 @@ export class SessionManager {
     }
   }
 
-  /** Run a prompt turn, then one more for each Plan the user sent back, then go `idle`. */
+  /** Run a prompt turn, then one more for each queued prompt, then go `idle`. */
   private async runTurns(session: TrackedSession, acpSessionId: string, prompt: string): Promise<void> {
     const { info, client } = session;
-    let text: string | undefined = prompt;
-    while (text !== undefined) {
+    let next: NextPrompt | undefined = { text: prompt, revisesPlan: false };
+    while (next) {
       try {
-        // A Plan sent back outside plan mode must still be revised inside it.
-        if (info.status === 'planning' && !info.planMode) await client.setMode(acpSessionId, 'plan');
-        await client.prompt(acpSessionId, text);
+        if (next.revisesPlan && !info.planMode) await client.setMode(acpSessionId, 'plan');
+        // An interrupt during the mode change stops this prompt too.
+        if (!info.interrupting) {
+          if (info.status !== activeStatus(info)) this.setStatus(session, activeStatus(info));
+          await client.prompt(acpSessionId, next.text);
+        }
       } catch (err) {
         if (session.closing) return;
         const error = toError(err);
@@ -279,33 +346,69 @@ export class SessionManager {
         }
         this.emit({ type: 'session:error', sessionId: info.id, message: error.message });
       }
-      text = session.feedback;
-      session.feedback = undefined;
+      const wasInterrupting = info.interrupting;
+      next = this.takeNextPrompt(session);
+      if (next && wasInterrupting) this.setStatus(session, activeStatus(info));
     }
     this.setStatus(session, 'idle');
   }
 
-  /** Hold a Plan until the user decides. Reject everything else. */
+  /** End the interrupt, if there is one, and take the queued prompt. */
+  private takeNextPrompt(session: TrackedSession): NextPrompt | undefined {
+    const { nextPrompt } = session;
+    clearTimeout(session.cancelTimer);
+    delete session.info.interrupting;
+    session.nextPrompt = undefined;
+    return nextPrompt;
+  }
+
+  /** Hold a request until the user decides. Reject one that the user cannot decide. */
   private handlePermission(
     session: TrackedSession,
-    { title, plan }: PermissionRequest,
+    { title, plan, toolKind, rawInput, locations, canApprove }: PermissionRequest,
+    signal: AbortSignal,
   ): PermissionDecision | Promise<PermissionDecision> {
-    const { info, closing, feedback } = session;
+    const { info, closing, pending, nextPrompt } = session;
+    if (info.interrupting) return 'cancelled';
     // With feedback still to deliver, another Plan is already outdated.
-    if (closing || (plan !== undefined && feedback !== undefined)) return 'reject_once';
-    if (plan === undefined || (info.status !== 'planning' && info.status !== 'running')) {
+    if (closing || (plan !== undefined && nextPrompt)) return 'reject_once';
+    if (!canApprove || !['planning', 'running', 'waiting'].includes(info.status)) {
+      const reason = canApprove ? 'outside a turn' : 'that cannot be approved once';
       this.emit({
         type: 'session:error',
         sessionId: info.id,
-        message: `Reticle rejected a permission request it cannot show yet: ${title}`,
+        message: `Reticle rejected a permission request ${reason}: ${title}`,
       });
       return 'reject_once';
     }
-    return new Promise((resolve) => {
-      session.decide = resolve;
-      info.checkpoint = { id: randomUUID(), kind: 'plan', plan };
-      this.setStatus(session, 'waiting');
+    const id = randomUUID();
+    const checkpoint: Checkpoint =
+      plan === undefined
+        ? { id, kind: 'permission', title, toolKind, rawInput, locations }
+        : { id, kind: 'plan', plan };
+    return new Promise((decide) => {
+      const request = { checkpoint, decide };
+      pending.push(request);
+      signal.addEventListener('abort', () => this.withdraw(session, request), { once: true });
+      if (pending.length === 1) this.showNextCheckpoint(session);
     });
+  }
+
+  /** Drop a request that the Harness no longer waits for. */
+  private withdraw(session: TrackedSession, request: PendingRequest): void {
+    const index = session.pending.indexOf(request);
+    // A lost connection aborts requests too; fail() then clears all of them.
+    if (index === -1 || session.client.isClosed) return;
+    session.pending.splice(index, 1);
+    if (index === 0) this.showNextCheckpoint(session);
+  }
+
+  /** Wait at the oldest pending request, or go back to work when none is left. */
+  private showNextCheckpoint(session: TrackedSession): void {
+    const { info, pending } = session;
+    if (pending.length === 0) return this.setStatus(session, activeStatus(info));
+    info.checkpoint = pending[0].checkpoint;
+    this.setStatus(session, 'waiting');
   }
 
   private setPlanMode({ info, closing }: TrackedSession, planMode: boolean): void {
@@ -319,9 +422,8 @@ export class SessionManager {
     if (session.closing || info.status === 'errored') return;
     if (status !== 'waiting') {
       delete info.checkpoint;
-      // Still set only when the turn ended or the Harness died before the user decided.
-      session.decide?.('reject_once');
-      session.decide = undefined;
+      // Requests are left only when the turn ended or the Harness died before the user decided.
+      for (const { decide } of session.pending.splice(0)) decide('reject_once');
     }
     info.status = status;
     this.emit({ type: 'session:status', session: { ...info } });
@@ -330,6 +432,7 @@ export class SessionManager {
   private fail(session: TrackedSession, error: Error): void {
     const { info, client, closing } = session;
     if (closing || info.status === 'errored') return;
+    this.takeNextPrompt(session);
     this.setStatus(session, 'errored');
     this.emit({ type: 'session:error', sessionId: info.id, message: error.message });
     // The Harness can drop its connection and keep running; never leave it behind.

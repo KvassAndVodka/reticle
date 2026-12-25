@@ -7,6 +7,7 @@ import {
   type SessionInfo,
   type SessionStatus,
 } from './daemon-client';
+import { PermissionView } from './PermissionView';
 import { PlanView } from './PlanView';
 
 export interface AppProps {
@@ -21,6 +22,12 @@ const STATUS_LABELS: Record<SessionStatus, string> = {
   idle: 'Idle',
   errored: 'Errored',
 };
+
+const statusLabel = ({ status, interrupting }: SessionInfo) =>
+  interrupting ? 'Interrupting…' : STATUS_LABELS[status];
+
+/** Longer than a double press, so that it cannot approve a queued request unread. */
+const APPROVE_GUARD_MS = 500;
 
 interface SessionView {
   info: SessionInfo;
@@ -167,7 +174,20 @@ export function App({ client }: AppProps) {
   const { sessions, focusedId, closedIds, userSwitches } = state;
   const focused = sessions.find(({ info }) => info.id === focusedId);
   const checkpoint = focused?.info.checkpoint;
-  const undecided = checkpoint !== undefined && checkpoint.id !== focused?.decidedId;
+  const checkpointId = checkpoint?.id;
+  const undecided = checkpointId !== undefined && checkpointId !== focused?.decidedId;
+  /** The Checkpoint that has been on screen for `APPROVE_GUARD_MS`. */
+  const [readableId, setReadableId] = useState<string>();
+  const canApprove = undecided && (checkpoint?.kind === 'plan' || checkpointId === readableId);
+  const canReject = undecided && checkpoint?.kind === 'permission';
+  const isActive = focused !== undefined && ['planning', 'running', 'waiting'].includes(focused.info.status);
+  const canType = isActive || focused?.info.status === 'idle';
+  const canSend =
+    canType &&
+    !focused?.info.interrupting &&
+    focused?.draft.trim() !== '' &&
+    // A Plan takes one answer; anything else can always be interrupted.
+    (checkpoint?.kind !== 'plan' || undecided);
 
   useEffect(() => {
     let active = true;
@@ -186,9 +206,22 @@ export function App({ client }: AppProps) {
     };
   }, [client]);
 
-  // No dependency list: the shortcut must always act on the Checkpoint that is on screen.
+  useEffect(() => {
+    const timer = setTimeout(() => setReadableId(checkpointId), APPROVE_GUARD_MS);
+    return () => {
+      clearTimeout(timer);
+      setReadableId(undefined);
+    };
+  }, [checkpointId]);
+
+  // No dependency list: the shortcuts must always act on the Checkpoint that is on screen.
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
+      // While an input method composes text, Escape belongs to it.
+      if (e.key === 'Escape' && isActive && !e.repeat && !e.isComposing) {
+        e.preventDefault();
+        void interject();
+      }
       if (!e.altKey) return;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -197,8 +230,13 @@ export function App({ client }: AppProps) {
       // macOS types "å" for Option+A.
       if (['a', 'å'].includes(e.key.toLowerCase()) && !e.ctrlKey && !e.metaKey && undecided) {
         e.preventDefault();
-        // A held key must not approve a Plan that arrives while it is down.
-        if (!e.repeat) void decide('approve');
+        // A held key must not approve a Checkpoint that arrives while it is down.
+        if (!e.repeat && canApprove) void decide('approve');
+      }
+      // macOS types "®" for Option+R.
+      if (['r', '®'].includes(e.key.toLowerCase()) && !e.ctrlKey && !e.metaKey && canReject) {
+        e.preventDefault();
+        if (!e.repeat) void decide('reject');
       }
     }
     window.addEventListener('keydown', handleKeyDown);
@@ -245,18 +283,15 @@ export function App({ client }: AppProps) {
     }
   }
 
-  const canSend = (focused?.info.status === 'idle' || undecided) && focused?.draft.trim() !== '';
-
-  /** Approve the Plan on screen, or send it back with the draft as feedback. */
-  async function decide(decision: 'approve' | 'revise') {
-    if (!focused || !checkpoint) return;
+  /** Decide the Checkpoint on screen. `revise` sends a Plan back with the draft as feedback. */
+  async function decide(decision: 'approve' | 'reject' | 'revise') {
+    if (!focused || checkpointId === undefined) return;
     const sessionId = focused.info.id;
-    const checkpointId = checkpoint.id;
     const feedback = focused.draft;
     dispatch({ type: 'promptSending', sessionId });
     dispatch({ type: 'decided', sessionId, checkpointId });
     try {
-      if (decision === 'approve') {
+      if (decision !== 'revise') {
         await client.resolveCheckpoint(sessionId, { checkpointId, decision });
       } else {
         await client.resolveCheckpoint(sessionId, { checkpointId, decision, feedback });
@@ -272,10 +307,24 @@ export function App({ client }: AppProps) {
     }
   }
 
+  /** Stop the focused Session's turn. With `text`, that is its next prompt. */
+  async function interject(text?: string) {
+    if (!focused) return;
+    const sessionId = focused.info.id;
+    dispatch({ type: 'promptSending', sessionId });
+    try {
+      await client.interject(sessionId, text);
+      if (text !== undefined) dispatch({ type: 'promptSent', sessionId, text });
+    } catch (err) {
+      dispatch({ type: 'session:error', sessionId, message: errorText(err, 'Failed to interject') });
+    }
+  }
+
   async function handleSubmitPrompt(e: FormEvent) {
     e.preventDefault();
     if (!focused || !canSend) return;
-    if (checkpoint) return decide('revise');
+    if (checkpoint?.kind === 'plan') return decide('revise');
+    if (isActive) return interject(focused.draft);
     const sessionId = focused.info.id;
     const text = focused.draft;
     dispatch({ type: 'promptSending', sessionId });
@@ -326,7 +375,7 @@ export function App({ client }: AppProps) {
                   >
                     <strong>{info.name}</strong>
                     <span className="session-state">
-                      <span className={`status status-${info.status}`}>{STATUS_LABELS[info.status]}</span>
+                      <span className={`status status-${info.status}`}>{statusLabel(info)}</span>
                       {info.status === 'idle' && info.planMode && <span className="badge">Plan mode</span>}
                     </span>
                     <span className="meta">{info.harness}</span>
@@ -377,7 +426,7 @@ export function App({ client }: AppProps) {
             <header>
               <h2>{focused.info.name}</h2>
               <span data-testid="session-status" className={`status status-${focused.info.status}`}>
-                {STATUS_LABELS[focused.info.status]}
+                {statusLabel(focused.info)}
               </span>
             </header>
             <pre data-testid="session-output" className="output">
@@ -385,6 +434,7 @@ export function App({ client }: AppProps) {
             </pre>
             {/* Keyed, so that a revised Plan starts scrolled to its top. */}
             {checkpoint?.kind === 'plan' && <PlanView key={checkpoint.id} plan={checkpoint.plan} />}
+            {checkpoint?.kind === 'permission' && <PermissionView key={checkpoint.id} checkpoint={checkpoint} />}
             {focused.error && (
               <p role="alert" className="error">
                 {focused.error}
@@ -394,30 +444,65 @@ export function App({ client }: AppProps) {
             <form className="prompt" onSubmit={handleSubmitPrompt}>
               <input
                 ref={promptRef}
-                aria-label={checkpoint ? 'Feedback on the Plan' : 'Prompt'}
-                placeholder={checkpoint ? 'Say what to change...' : 'Send a prompt...'}
+                aria-label={checkpoint?.kind === 'plan' ? 'Feedback on the Plan' : 'Prompt'}
+                placeholder={
+                  checkpoint?.kind === 'plan'
+                    ? 'Say what to change...'
+                    : isActive
+                      ? 'Stop this turn and say what to do instead...'
+                      : 'Send a prompt...'
+                }
+                disabled={!canType}
                 value={focused.draft}
                 onChange={(e) =>
                   dispatch({ type: 'draft', sessionId: focused.info.id, draft: e.target.value })
                 }
               />
               <button type="submit" disabled={!canSend}>
-                {checkpoint ? 'Request changes' : 'Send'}
+                {checkpoint?.kind === 'plan' ? 'Request changes' : isActive ? 'Interject' : 'Send'}
               </button>
+              {/* These buttons go away after a click; do not strand keyboard users. */}
+              {isActive && (
+                <button
+                  type="button"
+                  aria-keyshortcuts="Escape"
+                  title="Escape"
+                  onClick={() => {
+                    promptRef.current?.focus();
+                    void interject();
+                  }}
+                >
+                  Interrupt
+                </button>
+              )}
+              {checkpoint?.kind === 'permission' && (
+                <button
+                  type="button"
+                  className="danger"
+                  aria-keyshortcuts="Alt+R"
+                  title="Alt+R"
+                  disabled={!canReject}
+                  onClick={() => {
+                    promptRef.current?.focus();
+                    void decide('reject');
+                  }}
+                >
+                  Reject
+                </button>
+              )}
               {checkpoint && (
                 <button
                   type="button"
                   className="primary"
                   aria-keyshortcuts="Alt+A"
                   title="Alt+A"
-                  disabled={!undecided}
+                  disabled={!canApprove}
                   onClick={() => {
-                    // This button goes away with the Checkpoint; do not strand keyboard users.
                     promptRef.current?.focus();
                     void decide('approve');
                   }}
                 >
-                  Approve Plan
+                  {checkpoint.kind === 'plan' ? 'Approve Plan' : 'Approve'}
                 </button>
               )}
             </form>

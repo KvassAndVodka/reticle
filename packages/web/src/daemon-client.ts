@@ -1,5 +1,18 @@
 export type SessionStatus = 'initializing' | 'planning' | 'running' | 'waiting' | 'idle' | 'errored';
 
+export type Checkpoint =
+  | { id: string; kind: 'plan'; plan: string }
+  | {
+      id: string;
+      kind: 'permission';
+      title: string;
+      toolKind?: string;
+      /** The tool's arguments, exactly as the Harness sent them. */
+      rawInput?: unknown;
+      /** Paths the tool touches. */
+      locations?: string[];
+    };
+
 export interface SessionInfo {
   id: string;
   name: string;
@@ -11,7 +24,9 @@ export interface SessionInfo {
   /** The Harness is in plan mode: it proposes a Plan before it changes files. */
   planMode: boolean;
   /** What the user must decide. Set only while `status` is `waiting`. */
-  checkpoint?: { id: string; kind: 'plan'; plan: string };
+  checkpoint?: Checkpoint;
+  /** The user stopped the turn, and the Harness has not ended it yet. */
+  interrupting?: boolean;
   acpSessionId?: string;
   createdAt: string;
 }
@@ -23,7 +38,7 @@ export type DaemonEvent =
   | { type: 'session:closed'; sessionId: string };
 
 export type CheckpointResolution = { checkpointId: string } & (
-  | { decision: 'approve' }
+  | { decision: 'approve' | 'reject' }
   | { decision: 'revise'; feedback: string }
 );
 
@@ -34,6 +49,8 @@ export interface DaemonClient {
   closeSession(sessionId: string, options?: { force?: boolean }): Promise<void>;
   sendPrompt(sessionId: string, text: string): Promise<void>;
   resolveCheckpoint(sessionId: string, body: CheckpointResolution): Promise<void>;
+  /** Stop the current turn. With `text`, send it as the next prompt; without it, go idle. */
+  interject(sessionId: string, text?: string): Promise<void>;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
 
@@ -97,6 +114,14 @@ export function createBrowserDaemonClient(baseUrl = ''): DaemonClient {
         body: JSON.stringify(body),
       });
       if (!res.ok) throw await responseError(res, 'Failed to resolve the Checkpoint');
+    },
+    async interject(sessionId, text) {
+      const res = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/interject`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      if (!res.ok) throw await responseError(res, 'Failed to interject');
     },
     subscribe(listener) {
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';

@@ -1,5 +1,18 @@
 export type SessionStatus = 'initializing' | 'planning' | 'running' | 'waiting' | 'idle' | 'errored';
 
+export type Checkpoint =
+  | { id: string; kind: 'plan'; plan: string }
+  | {
+      id: string;
+      kind: 'permission';
+      title: string;
+      toolKind?: string;
+      /** The tool's arguments, exactly as the Harness sent them. */
+      rawInput?: unknown;
+      /** Paths the tool touches. */
+      locations?: string[];
+    };
+
 export interface SessionInfo {
   id: string;
   name: string;
@@ -12,7 +25,9 @@ export interface SessionInfo {
   /** The Harness is in plan mode: it proposes a Plan before it changes files. */
   planMode: boolean;
   /** What the user must decide. Set only while `status` is `waiting`. */
-  checkpoint?: { id: string; kind: 'plan'; plan: string };
+  checkpoint?: Checkpoint;
+  /** The user stopped the turn, and the Harness has not ended it yet. */
+  interrupting?: boolean;
   acpSessionId?: string;
   createdAt: string;
 }

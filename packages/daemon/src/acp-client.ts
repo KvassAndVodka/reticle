@@ -22,12 +22,22 @@ export interface PermissionRequest {
   title: string;
   /** The Markdown Plan, when the Harness asks to leave plan mode. Unset for any other request. */
   plan?: string;
+  toolKind?: string;
+  rawInput?: unknown;
+  locations?: string[];
+  /** The Harness offers `allow_once`. Without it, the user has nothing to approve. */
+  canApprove: boolean;
 }
 
-/** Never `allow_always`: one approval must not stop later Plans from reaching the user. */
-export type PermissionDecision = 'allow_once' | 'reject_once';
+/**
+ * Never `allow_always`: one approval must not stop later requests from reaching the user.
+ * `cancelled` is the answer ACP requires for a turn that the client cancelled.
+ */
+export type PermissionDecision = 'allow_once' | 'reject_once' | 'cancelled';
+/** `signal` aborts when the Harness withdraws the request or the connection closes. */
 export type PermissionHandler = (
   request: PermissionRequest,
+  signal: AbortSignal,
 ) => PermissionDecision | Promise<PermissionDecision>;
 
 export interface AcpClientOptions {
@@ -39,13 +49,24 @@ const EXIT_DETAILS_GRACE_MS = 250;
 const SIGKILL_AFTER_MS = 2000;
 const CANCELLED: RequestPermissionResponse = { outcome: { outcome: 'cancelled' } };
 
-function planOf({ toolCall, options }: RequestPermissionRequest): string | undefined {
-  // Without `allow_once` the user could not approve the Plan, so it is no Checkpoint.
-  if (toolCall.kind !== 'switch_mode' || !options.some(({ kind }) => kind === 'allow_once')) return;
+function planOf({ toolCall }: RequestPermissionRequest): string | undefined {
+  if (toolCall.kind !== 'switch_mode') return;
   const text = (toolCall.content ?? [])
     .flatMap((item) => (item.type === 'content' && item.content.type === 'text' ? [item.content.text] : []))
     .join('\n\n');
   return text.trim() ? text : undefined;
+}
+
+function describePermission(request: RequestPermissionRequest): PermissionRequest {
+  const { title, kind, rawInput, locations } = request.toolCall;
+  return {
+    title: title ?? kind ?? 'unknown action',
+    plan: planOf(request),
+    toolKind: kind ?? undefined,
+    rawInput: rawInput ?? undefined,
+    locations: locations?.length ? locations.map(({ path }) => path) : undefined,
+    canApprove: request.options.some((option) => option.kind === 'allow_once'),
+  };
 }
 
 /** ACP v1 client for one Harness child process, over stdio. */
@@ -136,6 +157,11 @@ export class AcpClient {
         prompt: [{ type: 'text', text }],
       }),
     );
+  }
+
+  /** Ask the Harness to stop the current turn. `prompt()` still settles only when the turn ends. */
+  async cancel(acpSessionId: string): Promise<void> {
+    await this.requireConnection().agent.notify(methods.agent.session.cancel, { sessionId: acpSessionId });
   }
 
   /** Register a listener for streamed `agent_message_chunk` text updates. */
@@ -234,15 +260,11 @@ export class AcpClient {
     signal: AbortSignal,
   ): Promise<RequestPermissionResponse> {
     if (!this.permissionHandler || signal.aborted) return CANCELLED;
-    // Aborts when the Harness withdraws the request or the connection closes.
     const aborted = new Promise<undefined>((resolve) => {
       signal.addEventListener('abort', () => resolve(undefined), { once: true });
     });
     const decision = await Promise.race([
-      this.permissionHandler({
-        title: request.toolCall.title ?? request.toolCall.kind ?? 'unknown action',
-        plan: planOf(request),
-      }),
+      this.permissionHandler(describePermission(request), signal),
       aborted,
     ]);
     const option = request.options.find(({ kind }) => kind === decision);

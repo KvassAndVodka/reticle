@@ -102,8 +102,10 @@ function parseCheckpointResolution(body: Record<string, unknown>): CheckpointRes
   if (typeof checkpointId !== 'string' || !checkpointId) {
     throw new BadRequestError('checkpointId must be a non-empty string');
   }
-  if (decision === 'approve') return { checkpointId, decision };
-  if (decision !== 'revise') throw new BadRequestError('decision must be "approve" or "revise"');
+  if (decision === 'approve' || decision === 'reject') return { checkpointId, decision };
+  if (decision !== 'revise') {
+    throw new BadRequestError('decision must be "approve", "reject" or "revise"');
+  }
   if (typeof feedback !== 'string' || !feedback.trim()) {
     throw new BadRequestError('Feedback must be non-empty');
   }
@@ -217,6 +219,18 @@ export function createDaemonServer(options: DaemonServerOptions) {
       if (method === 'POST' && checkpointMatch) {
         const resolution = parseCheckpointResolution(await readJsonBody(req));
         options.sessionManager.resolveCheckpoint(checkpointMatch[1], resolution);
+        sendJson(res, 202, { ok: true });
+        return;
+      }
+
+      const interjectMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/interject$/);
+      if (method === 'POST' && interjectMatch) {
+        const { text } = await readJsonBody(req);
+        // Blank text is a mistake, not an interrupt: it must not stop a turn.
+        if (text !== undefined && (typeof text !== 'string' || !text.trim())) {
+          throw new BadRequestError('Interjection text must be non-empty');
+        }
+        options.sessionManager.interject(interjectMatch[1], text);
         sendJson(res, 202, { ok: true });
         return;
       }

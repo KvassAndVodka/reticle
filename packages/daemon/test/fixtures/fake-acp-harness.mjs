@@ -1,6 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let sessionCounter = 0;
@@ -12,6 +13,9 @@ let revising = false;
 let requestCounter = 0;
 /** Resolvers for requests sent to the client, by id. */
 const pendingRequests = new Map();
+
+/** The current turn. `promise` resolves when the client cancels it. */
+let turn;
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
@@ -30,8 +34,15 @@ function writeFile(name, content) {
   writeFileSync(path.join(sessionCwd, name), content);
 }
 
+const ALL_OPTIONS = [
+  // First, like Claude's adapter, so that picking any "allow" option picks the wrong one.
+  { optionId: 'always', name: 'Yes, and never ask again', kind: 'allow_always' },
+  { optionId: 'once', name: 'Yes', kind: 'allow_once' },
+  { optionId: 'no', name: 'No', kind: 'reject_once' },
+];
+
 /** Resolves with the client's `RequestPermissionOutcome`. */
-function requestPermission(sessionId, toolCall) {
+function requestPermission(sessionId, toolCall, options = ALL_OPTIONS) {
   const id = `fake-request-${++requestCounter}`;
   send({
     jsonrpc: '2.0',
@@ -40,15 +51,25 @@ function requestPermission(sessionId, toolCall) {
     params: {
       sessionId,
       toolCall: { toolCallId: id, ...toolCall },
-      options: [
-        // First, like Claude's adapter, so that picking any "allow" option picks the wrong one.
-        { optionId: 'always', name: 'Yes, and never ask again', kind: 'allow_always' },
-        { optionId: 'once', name: 'Yes', kind: 'allow_once' },
-        { optionId: 'no', name: 'No', kind: 'reject_once' },
-      ],
+      options,
     },
   });
   return new Promise((resolve) => pendingRequests.set(id, (result) => resolve(result.outcome)));
+}
+
+/** Ask to run `command`. Resolves with the chosen option id, or `cancelled`. */
+async function askToRun(sessionId, command, options) {
+  const outcome = await requestPermission(
+    sessionId,
+    {
+      kind: 'execute',
+      title: command,
+      rawInput: { command, timeout: 5 },
+      locations: [{ path: path.join(sessionCwd, 'build'), line: 1 }],
+    },
+    options,
+  );
+  return outcome.optionId ?? outcome.outcome;
 }
 
 /** Block on a Plan. Returns true once it is approved. */
@@ -79,12 +100,13 @@ flowchart LR
     content: [{ type: 'content', content: { type: 'text', text: plan } }],
   });
   if (outcome.optionId === 'always') throw new Error('Reticle must never choose allow_always');
-  revising = outcome.optionId !== 'once';
-  if (!revising) {
+  revising = outcome.optionId === 'no';
+  const approved = outcome.optionId === 'once';
+  if (approved) {
     mode = 'default';
     update(sessionId, { sessionUpdate: 'current_mode_update', currentModeId: mode });
   }
-  return !revising;
+  return approved;
 }
 
 async function handlePrompt(sessionId, text) {
@@ -105,9 +127,45 @@ async function handlePrompt(sessionId, text) {
     if (await proposePlan(sessionId, 'Updated Plan')) writeFile('second.txt', 'second');
     return;
   }
-  if (text === 'permission') {
-    const outcome = await requestPermission(sessionId, { kind: 'execute', title: 'rm -rf build' });
-    say(sessionId, `Permission: ${outcome.optionId}`);
+  const ask = text === 'permission' ? 'rm -rf build' : text.match(/^ask (.*)$/s)?.[1];
+  if (ask) {
+    const answer = await askToRun(sessionId, ask);
+    if (answer === 'cancelled' && !turn.cancelled) throw new Error('Request cancelled before session/cancel');
+    say(sessionId, `Permission: ${answer}`);
+    return;
+  }
+  if (text === 'multi-permission') {
+    const answers = await Promise.all([askToRun(sessionId, 'first'), askToRun(sessionId, 'second')]);
+    say(sessionId, `Permissions: ${answers.join(', ')}`);
+    return;
+  }
+  if (text === 'withdraw-permission') {
+    const first = askToRun(sessionId, 'first');
+    const requestId = `fake-request-${requestCounter}`;
+    const second = askToRun(sessionId, 'second');
+    // Late enough for the first request to reach the user.
+    await delay(100);
+    send({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId } });
+    say(sessionId, `Permissions: ${(await Promise.all([first, second])).join(', ')}`);
+    return;
+  }
+  if (text === 'permission-always-only') {
+    say(sessionId, `Permission: ${await askToRun(sessionId, 'rm -rf build', [ALL_OPTIONS[0]])}`);
+    return;
+  }
+  if (text === 'background-permission') {
+    // Like a background subagent: it asks after the turn has ended.
+    setTimeout(async () => say(sessionId, `Permission: ${await askToRun(sessionId, 'rm -rf build')}`), 50);
+    return;
+  }
+  if (text === 'slow') {
+    say(sessionId, 'Working');
+    await turn.promise;
+    return;
+  }
+  if (text === 'slow-permission') {
+    await turn.promise;
+    say(sessionId, `Permission: ${await askToRun(sessionId, 'too late')}`);
     return;
   }
   const switchMode = text.match(/^enter (\S+) mode$/);
@@ -134,7 +192,13 @@ rl.on('line', (line) => {
     return;
   }
 
-  if (msg.id === undefined) return;
+  if (msg.id === undefined) {
+    if (msg.method === 'session/cancel' && turn) {
+      turn.cancelled = true;
+      turn.resolve();
+    }
+    return;
+  }
   const respond = (result) => send({ jsonrpc: '2.0', id: msg.id, result });
   const respondError = (message) => send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message } });
 
@@ -175,9 +239,12 @@ rl.on('line', (line) => {
   if (msg.method === 'session/prompt') {
     const promptBlocks = Array.isArray(msg.params?.prompt) ? msg.params.prompt : [];
     const promptText = promptBlocks.map((b) => b?.text ?? '').join('');
-    if (promptText === 'hang') return;
+    // Never ends its turn, not even after session/cancel.
+    if (promptText === 'hang' || promptText === 'uncancellable') return;
+    const thisTurn = { cancelled: false, ...Promise.withResolvers() };
+    turn = thisTurn;
     handlePrompt(msg.params?.sessionId ?? 'fake-session-1', promptText).then(
-      () => respond({ stopReason: 'end_turn' }),
+      () => respond({ stopReason: thisTurn.cancelled ? 'cancelled' : 'end_turn' }),
       (err) => respondError(err.message),
     );
   }

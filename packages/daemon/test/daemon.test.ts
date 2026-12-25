@@ -23,11 +23,14 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     }
   });
 
-  async function startDaemon(overrides: Partial<DaemonServerOptions> = {}) {
+  async function startDaemon({
+    cancelTimeoutMs,
+    ...overrides
+  }: Partial<DaemonServerOptions> & { cancelTimeoutMs?: number } = {}) {
     const repo = createTempRepo();
     const worktreeRoot = createTempDir();
     const worktreeManager = new WorktreeManager(worktreeRoot);
-    const sessionManager = new SessionManager(worktreeManager);
+    const sessionManager = new SessionManager(worktreeManager, { cancelTimeoutMs });
     const daemon = createDaemonServer({
       sessionManager,
       defaultHarness,
@@ -84,6 +87,27 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
       expect(session?.status).toBe('idle');
     });
   }
+
+  /** Send a prompt and wait until the Session stops at a Checkpoint. */
+  async function runToCheckpoint(baseUrl: string, sessionId: string, text: string) {
+    expect((await postJson(`${baseUrl}/api/sessions/${sessionId}/prompt`, { text })).status).toBe(202);
+    return waitForCheckpoint(baseUrl, sessionId);
+  }
+
+  async function waitForCheckpoint(baseUrl: string, sessionId: string, previousId?: string) {
+    return vi.waitFor(async () => {
+      const session = (await listSessions(baseUrl)).find(({ id }) => id === sessionId)!;
+      expect(session.status).toBe('waiting');
+      expect(session.checkpoint!.id).not.toBe(previousId);
+      return session.checkpoint!;
+    });
+  }
+
+  const resolve = (baseUrl: string, sessionId: string, body: unknown) =>
+    postJson(`${baseUrl}/api/sessions/${sessionId}/checkpoint`, body);
+
+  const waitForIdle = (events: DaemonEvent[]) =>
+    vi.waitFor(() => expect(statusesOf(events).slice(2)).toContain('idle'));
 
   function closeSession(baseUrl: string, sessionId: string, query = ''): Promise<Response> {
     return fetch(`${baseUrl}/api/sessions/${sessionId}${query}`, { method: 'DELETE' });
@@ -296,27 +320,6 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
   });
 
   describe('Plan mode', () => {
-    /** Send a prompt and wait until the Session stops at a Checkpoint. */
-    async function runToCheckpoint(baseUrl: string, sessionId: string, text: string) {
-      expect((await postJson(`${baseUrl}/api/sessions/${sessionId}/prompt`, { text })).status).toBe(202);
-      return waitForCheckpoint(baseUrl, sessionId);
-    }
-
-    async function waitForCheckpoint(baseUrl: string, sessionId: string, previousId?: string) {
-      return vi.waitFor(async () => {
-        const session = (await listSessions(baseUrl)).find(({ id }) => id === sessionId)!;
-        expect(session.status).toBe('waiting');
-        expect(session.checkpoint!.id).not.toBe(previousId);
-        return session.checkpoint!;
-      });
-    }
-
-    const resolve = (baseUrl: string, sessionId: string, body: unknown) =>
-      postJson(`${baseUrl}/api/sessions/${sessionId}/checkpoint`, body);
-
-    const waitForIdle = (events: DaemonEvent[]) =>
-      vi.waitFor(() => expect(statusesOf(events).slice(2)).toContain('idle'));
-
     const has = (session: SessionInfo, file: string) => fs.existsSync(path.join(session.worktreePath, file));
 
     it('starts in plan mode, where the Harness refuses to write', async () => {
@@ -390,7 +393,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
       const revision = { checkpointId: first.id, decision: 'revise', feedback };
       expect((await resolve(baseUrl, session.id, revision)).status).toBe(202);
       const second = await waitForCheckpoint(baseUrl, session.id, first.id);
-      expect(second.plan).toContain(`Revised in plan mode: ${feedback}\n`);
+      expect(second).toMatchObject({ plan: expect.stringContaining(`Revised in plan mode: ${feedback}\n`) });
       expect(has(session, 'planned.txt')).toBe(false);
 
       const stale = await resolve(baseUrl, session.id, { checkpointId: first.id, decision: 'approve' });
@@ -435,7 +438,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
 
       await resolve(baseUrl, session.id, { checkpointId: first.id, decision: 'revise', feedback: 'smaller' });
       const second = await waitForCheckpoint(baseUrl, session.id, first.id);
-      expect(second.plan).toContain('Revised in plan mode: smaller');
+      expect(second).toMatchObject({ plan: expect.stringContaining('Revised in plan mode: smaller') });
       expect((await listSessions(baseUrl))[0].planMode).toBe(true);
       expect(has(session, 'second.txt')).toBe(false);
     });
@@ -478,16 +481,6 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
       expect((await listSessions(baseUrl))[0].checkpoint?.id).toBe(checkpointId);
     });
 
-    it('rejects a permission request that is not a Plan and reports it', async () => {
-      const { baseUrl, wsUrl } = await startDaemon();
-      const { events } = await openWs(wsUrl);
-      const session = await createSession(baseUrl, { skipPlan: true });
-      await runPrompt(baseUrl, session.id, 'permission');
-      expect(outputOf(events)).toBe('Permission: no');
-      expect(errorsOf(events)).toEqual([expect.stringContaining('rm -rf build')]);
-      expect(statusesOf(events)).not.toContain('waiting');
-    });
-
     it('closes a Session that waits at a Checkpoint', async () => {
       const { baseUrl, wsUrl } = await startDaemon();
       const { events } = await openWs(wsUrl);
@@ -511,6 +504,259 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
       await vi.waitFor(async () => expect((await listSessions(baseUrl))[0].status).toBe('errored'));
       expect((await listSessions(baseUrl))[0]).not.toHaveProperty('checkpoint');
       expect((await resolve(baseUrl, session.id, { checkpointId: id, decision: 'approve' })).status).toBe(409);
+    });
+  });
+
+  describe('permission Checkpoints', () => {
+    it.each([
+      ['approve', 'once', { skipPlan: true }, 'running'],
+      ['reject', 'no', { skipPlan: true }, 'running'],
+      ['approve', 'once', {}, 'planning'],
+    ])('%s answers with the "%s" option (%o)', async (decision, answer, options, active) => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl, options);
+
+      const checkpoint = await runToCheckpoint(baseUrl, session.id, 'permission');
+      expect(checkpoint).toEqual({
+        id: expect.any(String),
+        kind: 'permission',
+        title: 'rm -rf build',
+        toolKind: 'execute',
+        rawInput: { command: 'rm -rf build', timeout: 5 },
+        locations: [path.join(session.worktreePath, 'build')],
+      });
+
+      const resolution = { checkpointId: checkpoint.id, decision };
+      expect((await resolve(baseUrl, session.id, resolution)).status).toBe(202);
+      await waitForIdle(events);
+      expect(outputOf(events)).toBe(`Permission: ${answer}`);
+      expect(statusesOf(events)).toEqual(['initializing', 'idle', active, 'waiting', active, 'idle']);
+      expect(errorsOf(events)).toEqual([]);
+      const [after] = await listSessions(baseUrl);
+      expect(after.planMode).toBe(session.planMode);
+      expect(after).not.toHaveProperty('checkpoint');
+      expect((await resolve(baseUrl, session.id, resolution)).status).toBe(409);
+    });
+
+    it.each([
+      ['plan', { decision: 'reject' }],
+      ['permission', { decision: 'revise', feedback: 'no' }],
+    ])('returns 409 for a decision that does not fit a %s Checkpoint', async (prompt, body) => {
+      const { baseUrl } = await startDaemon();
+      const session = await createSession(baseUrl);
+      const { id: checkpointId } = await runToCheckpoint(baseUrl, session.id, prompt);
+      expect((await resolve(baseUrl, session.id, { checkpointId, ...body })).status).toBe(409);
+      expect((await listSessions(baseUrl))[0].checkpoint?.id).toBe(checkpointId);
+    });
+
+    it('shows parallel requests one at a time, oldest first', async () => {
+      const { baseUrl, wsUrl, sessionManager } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+
+      const first = await runToCheckpoint(baseUrl, session.id, 'multi-permission');
+      expect(first).toMatchObject({ title: 'first' });
+      await vi.waitFor(() => expect(sessionManager['sessions'].get(session.id)!.pending).toHaveLength(2));
+      await resolve(baseUrl, session.id, { checkpointId: first.id, decision: 'approve' });
+      const [{ status, checkpoint: second }] = await listSessions(baseUrl);
+      expect(status).toBe('waiting');
+      expect(second).toMatchObject({ title: 'second' });
+
+      await resolve(baseUrl, session.id, { checkpointId: second!.id, decision: 'reject' });
+      await waitForIdle(events);
+      expect(outputOf(events)).toBe('Permissions: once, no');
+      expect(statusesOf(events)).toEqual([
+        'initializing',
+        'idle',
+        'planning',
+        'waiting',
+        'waiting',
+        'planning',
+        'idle',
+      ]);
+    });
+
+    it('moves on when the Harness withdraws the request on screen', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+
+      const first = await runToCheckpoint(baseUrl, session.id, 'withdraw-permission');
+      expect(first).toMatchObject({ title: 'first' });
+      const second = await waitForCheckpoint(baseUrl, session.id, first.id);
+      expect(second).toMatchObject({ title: 'second' });
+
+      const approve = (checkpointId: string) =>
+        resolve(baseUrl, session.id, { checkpointId, decision: 'approve' });
+      expect((await approve(first.id)).status).toBe(409);
+      expect((await approve(second.id)).status).toBe(202);
+      await waitForIdle(events);
+      expect(outputOf(events)).toBe('Permissions: cancelled, once');
+    });
+
+    it.each([
+      ['arrives while the Session is idle', 'background-permission', 'no'],
+      ['cannot be approved once', 'permission-always-only', 'cancelled'],
+    ])('rejects and reports a request that %s', async (_, prompt, answer) => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      await runPrompt(baseUrl, session.id, prompt);
+      await vi.waitFor(() => expect(outputOf(events)).toBe(`Permission: ${answer}`));
+      expect(errorsOf(events)).toEqual([expect.stringContaining('rm -rf build')]);
+      expect(statusesOf(events)).not.toContain('waiting');
+    });
+  });
+
+  describe('Interjections', () => {
+    const interject = (baseUrl: string, sessionId: string, body: unknown = {}) =>
+      postJson(`${baseUrl}/api/sessions/${sessionId}/interject`, body);
+
+    /** Start a turn that streams "Working" and then waits for session/cancel. */
+    async function startSlowTurn(baseUrl: string, events: DaemonEvent[], sessionId: string) {
+      await postJson(`${baseUrl}/api/sessions/${sessionId}/prompt`, { text: 'slow' });
+      await vi.waitFor(() => expect(outputOf(events)).toBe('Working'));
+    }
+
+    it('interrupts a running turn and goes idle without another prompt', async () => {
+      const { baseUrl, wsUrl, sessionManager } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      const prompt = vi.spyOn(sessionManager['sessions'].get(session.id)!.client, 'prompt');
+      await startSlowTurn(baseUrl, events, session.id);
+
+      for (const text of ['   ', '', 5, null]) {
+        expect((await interject(baseUrl, session.id, { text })).status).toBe(400);
+      }
+      expect((await listSessions(baseUrl))[0]).not.toHaveProperty('interrupting');
+
+      const res = await interject(baseUrl, session.id);
+      expect(res.status).toBe(202);
+      expect(await res.json()).toEqual({ ok: true });
+      await waitForIdle(events);
+      expect(events).toContainEqual({
+        type: 'session:status',
+        session: expect.objectContaining({ status: 'planning', interrupting: true }),
+      });
+      expect((await listSessions(baseUrl))[0]).not.toHaveProperty('interrupting');
+      expect(prompt).toHaveBeenCalledTimes(1);
+      expect(outputOf(events)).toBe('Working');
+      expect(errorsOf(events)).toEqual([]);
+
+      // Idle: nothing to interrupt, and text is a normal prompt.
+      expect((await interject(baseUrl, session.id)).status).toBe(202);
+      expect((await listSessions(baseUrl))[0].status).toBe('idle');
+      expect((await interject(baseUrl, session.id, { text: 'hi' })).status).toBe(202);
+      await vi.waitFor(() => expect(outputOf(events)).toBe('WorkingEcho: hi'));
+    });
+
+    it('delivers a text Interjection verbatim as the next prompt', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      await startSlowTurn(baseUrl, events, session.id);
+
+      const text = '  use *two* files\n ';
+      expect((await interject(baseUrl, session.id, { text })).status).toBe(202);
+      await waitForIdle(events);
+      expect(outputOf(events)).toBe(`WorkingEcho: ${text}`);
+      const turns = events.flatMap((e) =>
+        e.type === 'session:status' ? [[e.session.status, e.session.interrupting]] : [],
+      );
+      expect(turns.slice(2)).toEqual([
+        ['planning', undefined],
+        ['planning', true],
+        ['planning', undefined],
+        ['idle', undefined],
+      ]);
+    });
+
+    it('queues one text at most, and drops it on a pure interrupt', async () => {
+      const { baseUrl, wsUrl, sessionManager } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      await startSlowTurn(baseUrl, events, session.id);
+
+      // Hold back session/cancel, so that all three requests arrive before the turn ends.
+      const { client } = sessionManager['sessions'].get(session.id)!;
+      const prompt = vi.spyOn(client, 'prompt');
+      vi.spyOn(client, 'cancel').mockResolvedValueOnce();
+      expect((await interject(baseUrl, session.id, { text: 'one' })).status).toBe(202);
+      const second = await interject(baseUrl, session.id, { text: 'two' });
+      expect(second.status).toBe(409);
+      expect(await errorOf(second)).toContain('interrupting');
+      expect((await interject(baseUrl, session.id)).status).toBe(202);
+
+      await client.cancel(session.acpSessionId!);
+      await waitForIdle(events);
+      expect(prompt).not.toHaveBeenCalled();
+      expect(outputOf(events)).toBe('Working');
+    });
+
+    it('cancels every pending permission request, after session/cancel', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      const { id: checkpointId } = await runToCheckpoint(baseUrl, session.id, 'permission');
+
+      expect((await interject(baseUrl, session.id)).status).toBe(202);
+      expect((await resolve(baseUrl, session.id, { checkpointId, decision: 'approve' })).status).toBe(409);
+      await waitForIdle(events);
+      // The fake Harness fails the turn when the answer arrives before session/cancel.
+      expect(errorsOf(events)).toEqual([]);
+      expect(outputOf(events)).toBe('Permission: cancelled');
+      expect((await listSessions(baseUrl))[0]).not.toHaveProperty('checkpoint');
+    });
+
+    it('cancels a permission request that arrives after the interrupt', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      await postJson(`${baseUrl}/api/sessions/${session.id}/prompt`, { text: 'slow-permission' });
+      await interject(baseUrl, session.id);
+      await waitForIdle(events);
+      expect(outputOf(events)).toBe('Permission: cancelled');
+      expect(statusesOf(events)).not.toContain('waiting');
+      expect(errorsOf(events)).toEqual([]);
+    });
+
+    it('does not send feedback when the interrupt lands during the mode change', async () => {
+      const { baseUrl, wsUrl, sessionManager } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl, { skipPlan: true });
+      const { client } = sessionManager['sessions'].get(session.id)!;
+      const { id: checkpointId } = await runToCheckpoint(baseUrl, session.id, 'replan');
+
+      const prompt = vi.spyOn(client, 'prompt');
+      vi.spyOn(client, 'setMode').mockImplementationOnce(async () => sessionManager.interject(session.id));
+      await resolve(baseUrl, session.id, { checkpointId, decision: 'revise', feedback: 'smaller' });
+      await waitForIdle(events);
+      expect(prompt).not.toHaveBeenCalled();
+    });
+
+    it('kills a Harness that ignores session/cancel, and keeps the worktree', async () => {
+      const { baseUrl, wsUrl, sessionManager } = await startDaemon({ cancelTimeoutMs: 100 });
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl, { skipPlan: true });
+      await runPrompt(baseUrl, session.id, 'write work.txt unsaved');
+      const { pid } = sessionManager['sessions'].get(session.id)!.client['child']!;
+
+      await postJson(`${baseUrl}/api/sessions/${session.id}/prompt`, { text: 'uncancellable' });
+      expect((await interject(baseUrl, session.id, { text: 'never sent' })).status).toBe(202);
+      await vi.waitFor(() => expect(errorsOf(events)).toEqual(['Harness did not stop within 100ms']));
+      const [after] = await listSessions(baseUrl);
+      expect(after.status).toBe('errored');
+      expect(after).not.toHaveProperty('interrupting');
+      await vi.waitFor(() => expect(() => process.kill(pid!, 0)).toThrow('ESRCH'));
+      expect(fs.readFileSync(path.join(session.worktreePath, 'work.txt'), 'utf8')).toBe('unsaved');
+      expect((await interject(baseUrl, session.id)).status).toBe(409);
+      expect(errorsOf(events)).toHaveLength(1);
+    });
+
+    it('returns 404 for an unknown Session', async () => {
+      const { baseUrl } = await startDaemon();
+      expect((await interject(baseUrl, 'missing')).status).toBe(404);
     });
   });
 

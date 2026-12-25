@@ -1,8 +1,8 @@
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { createBrowserDaemonClient, type DaemonEvent, type SessionInfo } from './daemon-client';
+import { createBrowserDaemonClient, type Checkpoint, type DaemonEvent, type SessionInfo } from './daemon-client';
 
 function makeSession(n: number, overrides: Partial<SessionInfo> = {}): SessionInfo {
   return {
@@ -46,6 +46,7 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
   let existing: SessionInfo[];
   let promptStatus: number;
   let checkpointStatus: number;
+  let interjectStatus: number;
   /** Answers POST /api/sessions. */
   let create: () => Response | Promise<Response>;
   /** Answers DELETE /api/sessions/:id. */
@@ -56,6 +57,7 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     if (init?.method === 'DELETE') return close(url);
     if (url.endsWith('/prompt')) return Response.json({}, { status: promptStatus });
     if (url.endsWith('/checkpoint')) return Response.json({}, { status: checkpointStatus });
+    if (url.endsWith('/interject')) return Response.json({}, { status: interjectStatus });
     return Response.json({}, { status: 404 });
   });
 
@@ -63,6 +65,7 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     existing = [];
     promptStatus = 202;
     checkpointStatus = 202;
+    interjectStatus = 202;
     create = () => Response.json({ session: one }, { status: 201 });
     close = () => new Response(null, { status: 204 });
     fetchStub.mockClear();
@@ -86,6 +89,11 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
   const closeButton = (session: SessionInfo) =>
     screen.getByRole('button', { name: `Close ${session.name}` });
   const discardButton = () => screen.queryByRole('button', { name: 'Discard changes and close' });
+  /** The bodies of all POST requests to `/api/sessions/sess-1/<action>`. */
+  const bodiesOf = (action: string) =>
+    fetchStub.mock.calls
+      .filter(([url]) => url === `/api/sessions/sess-1/${action}`)
+      .map(([, init]) => JSON.parse(String(init?.body)));
 
   /** Render with `sessions` listed by the daemon. The newest one gets focus. */
   async function renderWith(...sessions: SessionInfo[]) {
@@ -123,7 +131,7 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     emitStatus('running');
     expect(status()).toHaveTextContent('Running');
     await user.type(promptInput(), 'next');
-    expect(sendButton()).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Send' })).toBeNull();
 
     emit({ type: 'session:chunk', sessionId: 'sess-1', text: 'Echo: ' });
     emit({ type: 'session:chunk', sessionId: 'sess-1', text: 'hello ui' });
@@ -281,6 +289,162 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     await user.click(closeButton(one));
     expect(await screen.findByRole('alert')).toHaveTextContent('git failed');
     expect(discardButton()).toBeNull();
+  });
+
+  describe('permission requests', () => {
+    const askingFor = (
+      id: string,
+      details: Partial<Extract<Checkpoint, { kind: 'permission' }>> = {},
+    ): SessionInfo => ({
+      ...one,
+      status: 'waiting',
+      checkpoint: { id, kind: 'permission', title: 'Run a command', ...details },
+    });
+    const card = () => screen.getByRole('region', { name: 'Permission request' });
+    const approveButton = () => screen.getByRole('button', { name: 'Approve' });
+    const rejectButton = () => screen.getByRole('button', { name: 'Reject' });
+    const preTexts = () => [...card().querySelectorAll('pre')].map((el) => el.textContent);
+
+    it('shows the whole request as plain text, with hidden characters escaped', async () => {
+      const long = 'x'.repeat(20_000);
+      await renderWith(
+        askingFor('cp-1', {
+          title: 'Run <b>this</b> **now**',
+          toolKind: 'execute',
+          locations: ['/repo/build', '/repo/a\u202eb'],
+          rawInput: {
+            command: 'echo one\n\trm -rf \u202ebuild\u0007\u200b\r',
+            content: long,
+            env: { CI: true, name: '\u2066x' },
+          },
+        }),
+      );
+      expect(within(card()).getByRole('heading', { name: 'Run <b>this</b> **now**' })).toBeInTheDocument();
+      expect(card().querySelector('b, strong')).toBeNull();
+      expect(card()).toHaveTextContent('execute');
+      expect(within(card()).getByText('/repo/build')).toBeInTheDocument();
+      expect(within(card()).getByText('/repo/a\\u{202e}b')).toBeInTheDocument();
+      for (const label of ['command', 'content', 'env']) {
+        expect(within(card()).getByText(label)).toBeInTheDocument();
+      }
+      expect(preTexts()).toEqual([
+        'echo one\n\trm -rf \\u{202e}build\\u{7}\\u{200b}\\u{d}',
+        long,
+        '{\n  "CI": true,\n  "name": "\\u{2066}x"\n}',
+      ]);
+    });
+
+    it.each([
+      ['plain text', 'plain text'],
+      [['a', 1], '[\n  "a",\n  1\n]'],
+      [{}, '{}'],
+    ])('shows input that has no fields: %j', async (rawInput, expected) => {
+      await renderWith(askingFor('cp-1', { rawInput }));
+      expect(preTexts()).toEqual([expected]);
+    });
+
+    it('says so when the Harness sent no input', async () => {
+      await renderWith(askingFor('cp-1'));
+      expect(card()).toHaveTextContent('did not send the tool input');
+      expect(card()).not.toHaveTextContent('Locations');
+      expect(card().querySelector('pre')).toBeNull();
+    });
+
+    it('approves with Alt+A, but not a request that just appeared', async () => {
+      const user = await renderWith(askingFor('cp-1'));
+      expect(approveButton()).toBeDisabled();
+      await waitFor(() => expect(approveButton()).toBeEnabled());
+
+      await user.keyboard('{Alt>}a{/Alt}');
+      emit({ type: 'session:status', session: askingFor('cp-2') });
+      await user.keyboard('{Alt>}a{/Alt}');
+      expect(bodiesOf('checkpoint')).toEqual([{ checkpointId: 'cp-1', decision: 'approve' }]);
+
+      await waitFor(() => expect(approveButton()).toBeEnabled());
+      await user.click(approveButton());
+      expect(bodiesOf('checkpoint')).toHaveLength(2);
+      expect(bodiesOf('checkpoint')[1]).toEqual({ checkpointId: 'cp-2', decision: 'approve' });
+      expect(promptInput()).toHaveFocus();
+    });
+
+    it.each(['r', '®'])('rejects at once with Alt+%s, and only once', async (key) => {
+      const user = await renderWith(askingFor('cp-1'));
+      await user.keyboard(`{Alt>}${key}{/Alt}`);
+      expect(rejectButton()).toBeDisabled();
+      await user.keyboard(`{Alt>}${key}{/Alt}`);
+      expect(bodiesOf('checkpoint')).toEqual([{ checkpointId: 'cp-1', decision: 'reject' }]);
+    });
+
+    it('sends text at a permission request as an Interjection', async () => {
+      const user = await renderWith(askingFor('cp-1'));
+      await user.type(promptInput(), 'use trash instead{Enter}');
+      expect(bodiesOf('interject')).toEqual([{ text: 'use trash instead' }]);
+      expect(bodiesOf('checkpoint')).toEqual([]);
+    });
+  });
+
+  describe('Interjections', () => {
+    const running: SessionInfo = { ...one, status: 'running' };
+    const interjectButton = () => screen.getByRole('button', { name: 'Interject' });
+    const interruptButton = () => screen.queryByRole('button', { name: 'Interrupt' });
+
+    it('sends the draft verbatim while the Session runs', async () => {
+      const user = await renderWith(running);
+      expect(promptInput()).toBeEnabled();
+      expect(interjectButton()).toBeDisabled();
+      await user.type(promptInput(), '   {Enter}');
+      expect(bodiesOf('interject')).toEqual([]);
+
+      await user.type(promptInput(), 'stop that ');
+      await user.click(interjectButton());
+      expect(bodiesOf('interject')).toEqual([{ text: '   stop that ' }]);
+      expect(bodiesOf('prompt')).toEqual([]);
+      await waitFor(() => expect(promptInput()).toHaveValue(''));
+    });
+
+    it('keeps the draft when the daemon refuses the Interjection', async () => {
+      interjectStatus = 409;
+      const user = await renderWith(running);
+      await user.type(promptInput(), 'keep me{Enter}');
+      expect(await screen.findByRole('alert')).toHaveTextContent('409');
+      expect(promptInput()).toHaveValue('keep me');
+    });
+
+    it.each(['Escape', 'button'])('interrupts with %s and shows that it waits', async (how) => {
+      const user = await renderWith(running);
+      await user.type(promptInput(), 'draft');
+      if (how === 'Escape') await user.keyboard('{Escape}');
+      else await user.click(interruptButton()!);
+      expect(bodiesOf('interject')).toEqual([{}]);
+
+      emit({ type: 'session:status', session: { ...running, interrupting: true } });
+      expect(status()).toHaveTextContent('Interrupting…');
+      expect(row(one)).toHaveTextContent('Interrupting…');
+      expect(promptInput()).toBeEnabled();
+      expect(promptInput()).toHaveValue('draft');
+      expect(interjectButton()).toBeDisabled();
+
+      emitStatus('idle');
+      expect(interruptButton()).toBeNull();
+      expect(sendButton()).toBeEnabled();
+      expect(promptInput()).toHaveFocus();
+    });
+
+    it('ignores Escape when it repeats, belongs to an input method, or nothing runs', async () => {
+      const user = await renderWith(running);
+      fireEvent.keyDown(promptInput(), { key: 'Escape', repeat: true });
+      fireEvent.keyDown(promptInput(), { key: 'Escape', isComposing: true });
+      emitStatus('idle');
+      await user.keyboard('{Escape}');
+      expect(bodiesOf('interject')).toEqual([]);
+    });
+
+    it.each(['initializing', 'errored'] as const)('disables the prompt while %s', async (state) => {
+      await renderWith({ ...one, status: state });
+      expect(promptInput()).toBeDisabled();
+      expect(sendButton()).toBeDisabled();
+      expect(interruptButton()).toBeNull();
+    });
   });
 
   describe('Plans', () => {
