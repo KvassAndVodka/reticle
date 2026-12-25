@@ -49,19 +49,58 @@ const permission = (id: string, rawInput?: unknown): Checkpoint => ({
 });
 const time = expect.stringMatching(/^\d{4}-\d\d-\d\dT/);
 
-it('creates a private database with three STRICT tables', () => {
+it('creates a private database with four STRICT tables', () => {
   const dbPath = createDbPath();
   open(dbPath).close();
   expect(fs.statSync(path.dirname(dbPath)).mode & 0o777).toBe(0o700);
   expect(fs.statSync(dbPath).mode & 0o777).toBe(0o600);
   withDb(dbPath, (db) => {
-    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 1 });
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
     const tables = db.prepare("SELECT name, strict FROM pragma_table_list WHERE name NOT LIKE 'sqlite_%'").all();
     expect(tables.map(({ name, strict }) => [name, strict]).sort()).toEqual([
       ['checkpoints', 1],
       ['plans', 1],
       ['sessions', 1],
+      ['settings', 1],
     ]);
+  });
+});
+
+/** Turn a database into one from version 1, which had no settings. */
+const downgrade = (dbPath: string) =>
+  withDb(dbPath, (db) => db.exec('DROP TABLE settings; PRAGMA user_version = 1;'));
+
+it('upgrades a database from version 1 and keeps its Sessions', () => {
+  const dbPath = createDbPath();
+  const old = open(dbPath);
+  old.insertSession({ info: session('1'), prompted: true });
+  old.insertCheckpoint('1', plan('p'));
+  old.close();
+  downgrade(dbPath);
+
+  const store = open(dbPath);
+  expect(store.listSessions()).toEqual([{ info: session('1'), prompted: true }]);
+  expect(store.getHistory('1')).toMatchObject([plan('p')]);
+  store.setSetting('key', 'first');
+  store.setSetting('key', 'second');
+  store.close();
+  withDb(dbPath, (db) => {
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
+  });
+  const again = open(dbPath);
+  expect(again.getSetting('key')).toBe('second');
+  expect(again.getSetting('missing')).toBeUndefined();
+});
+
+it('leaves a database from version 1 as it is when the upgrade fails', () => {
+  const dbPath = createDbPath();
+  open(dbPath).close();
+  downgrade(dbPath);
+  // In the way of the new table.
+  withDb(dbPath, (db) => db.exec('CREATE TABLE settings (other TEXT)'));
+  expect(() => new SessionStore(dbPath)).toThrow('already exists');
+  withDb(dbPath, (db) => {
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 1 });
   });
 });
 
@@ -86,10 +125,10 @@ it('refuses a database that is in use, until its owner closes it', () => {
 it('refuses a database from a newer version and leaves it as it is', () => {
   const dbPath = createDbPath();
   open(dbPath).close();
-  withDb(dbPath, (db) => db.exec('PRAGMA user_version = 2'));
-  expect(() => new SessionStore(dbPath)).toThrow('has schema version 2, but this daemon supports only 1');
+  withDb(dbPath, (db) => db.exec('PRAGMA user_version = 3'));
+  expect(() => new SessionStore(dbPath)).toThrow('has schema version 3, but this daemon supports only 2');
   withDb(dbPath, (db) => {
-    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 3 });
   });
 });
 

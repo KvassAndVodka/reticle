@@ -10,7 +10,7 @@ import type {
   SessionStatus,
 } from './types.ts';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const MAX_RAW_INPUT_BYTES = 64 * 1024;
 const SQLITE_BUSY = 5;
 
@@ -52,6 +52,9 @@ const SCHEMA = `
     decided_at TEXT
   ) STRICT;
 `;
+
+/** Added in version 2. */
+const SETTINGS_SCHEMA = 'CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT';
 
 export interface StoredSession {
   info: SessionInfo;
@@ -282,6 +285,17 @@ export class SessionStore {
     return (rows as unknown as HistoryRow[]).map(toHistoryEntry);
   }
 
+  getSetting(key: string): string | undefined {
+    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+    return (row as { value: string } | undefined)?.value;
+  }
+
+  setSetting(key: string, value: string): void {
+    this.db
+      .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
+      .run(key, value);
+  }
+
   /** Release the database. Safe to call more than once. */
   close(): void {
     if (this.db.isOpen) this.db.close();
@@ -296,7 +310,10 @@ export class SessionStore {
         `${dbPath} has schema version ${version}, but this daemon supports only ${SCHEMA_VERSION}. Update Reticle.`,
       );
     }
-    if (version === 0) this.db.exec(`${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION};`);
+    // The constructor runs this in a transaction, so an upgrade happens completely or not at all.
+    if (version < 1) this.db.exec(SCHEMA);
+    if (version < 2) this.db.exec(SETTINGS_SCHEMA);
+    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   private transaction(run: () => void): void {

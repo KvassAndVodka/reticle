@@ -97,6 +97,50 @@ export interface SessionDiff {
   unchecked: string[];
 }
 
+/** Something that Reticle can create in the user's home folder. */
+export type EnvTarget = {
+  /** Absolute path of what gets created. It also identifies the target. */
+  path: string;
+  /** The Harness that reads it. Unset when all of them do. */
+  harness?: string;
+  /** `blocked`: something else is there, and Reticle leaves it alone. */
+  status: 'missing' | 'present' | 'blocked';
+  /** The user decided about it, or it was there before. Never created again without being asked. */
+  handled: boolean;
+} & (
+  /** After consent, a new `skill-link` is created without asking. */
+  | { kind: 'skill-link' | 'link'; source: string }
+  | { kind: 'file'; content: string }
+);
+
+export interface EnvReport {
+  /** Null until the user decides. */
+  consent: 'accepted' | 'declined' | null;
+  targets: EnvTarget[];
+  warnings: string[];
+  /** What the user can add to their own files, because Reticle does not edit them. */
+  suggestions: Array<{ message: string; snippet: string }>;
+  mcpServers: Array<{ name: string; transport: 'stdio' | 'http' | 'sse' }>;
+  /** Set when the installed Plan skill is older than the one in this version of Reticle. */
+  planSkillUpdate?: { shippedVersion: number; shippedContent: string };
+}
+
+export type EnvConsent = { accept: string[]; skip: string[] } | { decline: true };
+
+export type RuleName = 'instructions' | 'reticle-plan';
+
+export interface Rule {
+  content: string;
+  exists: boolean;
+  /** Identifies the content on disk. Null when there is no file. */
+  revision: string | null;
+  path: string;
+  /** These three are set for `reticle-plan` only. */
+  shippedVersion?: number;
+  shippedContent?: string;
+  updateAvailable?: boolean;
+}
+
 export type DaemonEvent =
   | { type: 'session:status'; session: SessionInfo }
   /** A new Harness takes over. It can replay the output from the start, so drop what is there. */
@@ -124,6 +168,14 @@ export interface DaemonClient {
   /** Start a new Harness for a `disconnected` or `errored` Session. Resolves when it is ready. */
   resumeSession(sessionId: string): Promise<SessionInfo>;
   getSessionHistory(sessionId: string): Promise<SessionHistory>;
+  /** The environment that all Harnesses share. Changes nothing on disk. */
+  getEnv(): Promise<EnvReport>;
+  submitEnvConsent(consent: EnvConsent): Promise<EnvReport>;
+  /** Link new skills, and create the targets with these paths. Rejects with status 409 before consent. */
+  syncEnv(targets?: string[]): Promise<EnvReport>;
+  getRule(name: RuleName): Promise<Rule>;
+  /** Rejects with status 409 when the file on disk is no longer `expectedRevision`. */
+  saveRule(name: RuleName, content: string, expectedRevision: string | null): Promise<Rule>;
   /** Connects again when the connection is lost. The daemon then sends the status of each Session. */
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
@@ -217,6 +269,43 @@ export function createBrowserDaemonClient(baseUrl = ''): DaemonClient {
       const res = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/history`);
       if (!res.ok) throw await responseError(res, 'Failed to load history');
       return (await res.json()) as SessionHistory;
+    },
+    async getEnv() {
+      const res = await fetch(`${baseUrl}/api/env`);
+      if (!res.ok) throw await responseError(res, 'Failed to load the environment');
+      return (await res.json()) as EnvReport;
+    },
+    async submitEnvConsent(consent) {
+      const res = await fetch(`${baseUrl}/api/env/consent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(consent),
+      });
+      if (!res.ok) throw await responseError(res, 'Failed to save your choice');
+      return (await res.json()) as EnvReport;
+    },
+    async syncEnv(targets) {
+      const res = await fetch(`${baseUrl}/api/env/sync`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ targets }),
+      });
+      if (!res.ok) throw await responseError(res, 'Failed to sync the environment');
+      return (await res.json()) as EnvReport;
+    },
+    async getRule(name) {
+      const res = await fetch(`${baseUrl}/api/env/rules/${name}`);
+      if (!res.ok) throw await responseError(res, 'Failed to load the file');
+      return (await res.json()) as Rule;
+    },
+    async saveRule(name, content, expectedRevision) {
+      const res = await fetch(`${baseUrl}/api/env/rules/${name}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content, expectedRevision }),
+      });
+      if (!res.ok) throw await responseError(res, 'Failed to save the file');
+      return (await res.json()) as Rule;
     },
     subscribe(listener) {
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';

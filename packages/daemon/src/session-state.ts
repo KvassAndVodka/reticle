@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { AcpClient, type PermissionDecision, type PermissionRequest } from './acp-client.ts';
+import type { McpServer } from '@agentclientprotocol/sdk';
+import {
+  AcpClient,
+  type OpenedSession,
+  type PermissionDecision,
+  type PermissionRequest,
+} from './acp-client.ts';
 import type { SessionStore } from './store.ts';
 import type {
   Checkpoint,
@@ -57,6 +63,8 @@ export interface SessionManagerOptions {
   cancelTimeoutMs?: number;
   /** How to start each Harness, by name. The store never holds this, because it can hold secrets. */
   harnesses?: Record<string, HarnessSpawnConfig>;
+  /** The MCP servers that all Harnesses share. Called for every ACP session that opens or loads. */
+  loadMcpServers?: () => { servers: McpServer[]; warnings: string[] };
 }
 
 const DECISIONS = {
@@ -100,6 +108,9 @@ function toError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err));
 }
 
+const unsupportedMcpServer = (name: string) =>
+  `MCP server "${name}" is skipped: the Harness does not support its transport.`;
+
 /** The status of a Session whose Harness works on a turn. */
 function activeStatus({ planMode }: SessionInfo): SessionStatus {
   return planMode ? 'planning' : 'running';
@@ -124,6 +135,7 @@ export class SessionManager {
   private readonly listeners = new Set<DaemonEventListener>();
   private readonly sessions = new Map<string, TrackedSession>();
   private readonly cancelTimeoutMs: number;
+  private readonly loadMcpServers: NonNullable<SessionManagerOptions['loadMcpServers']>;
   private closed = false;
 
   /** Takes over `store`: brings back its Sessions as `disconnected`, and closes it in closeAll(). */
@@ -131,6 +143,7 @@ export class SessionManager {
     this.worktreeManager = worktreeManager;
     this.store = store;
     this.cancelTimeoutMs = options.cancelTimeoutMs ?? 45_000;
+    this.loadMcpServers = options.loadMcpServers ?? (() => ({ servers: [], warnings: [] }));
 
     store.recoverAfterRestart();
     for (const { info, prompted } of store.listSessions()) {
@@ -210,9 +223,12 @@ export class SessionManager {
     this.listen(session);
     this.emit({ type: 'session:status', session: { ...info } });
 
+    let mcpWarnings: string[];
     try {
       await client.start();
-      const { sessionId, modes } = await client.newSession(worktree.worktreePath);
+      const { servers, warnings } = this.loadMcpServers();
+      const { sessionId, modes, skippedMcpServers } = await client.newSession(worktree.worktreePath, servers);
+      mcpWarnings = [...warnings, ...skippedMcpServers.map(unsupportedMcpServer)];
       info.acpSessionId = sessionId;
       const targetMode = input.skipPlan ? 'default' : 'plan';
       if (!input.skipPlan && !modes?.availableModes.some((mode) => mode.id === 'plan')) {
@@ -232,6 +248,7 @@ export class SessionManager {
     // Registered only now: a Harness that dies during startup rejects the calls above instead.
     client.onClose((error) => this.fail(session, error ?? new Error('Harness closed')));
     this.setStatus(session, 'idle');
+    this.warn(session, mcpWarnings);
     return { ...info };
   }
 
@@ -250,6 +267,7 @@ export class SessionManager {
     }
     if (info.status !== 'disconnected' && info.status !== 'errored') return { ...info };
 
+    let mcpWarnings: string[];
     session.resuming = true;
     // setStatus() alone never leaves `errored`.
     info.status = 'initializing';
@@ -270,7 +288,9 @@ export class SessionManager {
       await client.start();
 
       const { planMode } = info;
-      const modes = await this.openAcpSession(session);
+      const { servers, warnings } = this.loadMcpServers();
+      const { modes, skippedMcpServers } = await this.openAcpSession(session, servers);
+      mcpWarnings = [...warnings, ...skippedMcpServers.map(unsupportedMcpServer)];
       const targetMode = planMode ? 'plan' : 'default';
       // Without a list of modes, still make sure that a Session in plan mode cannot write.
       if (modes ? modes.currentModeId !== targetMode : planMode) {
@@ -285,6 +305,7 @@ export class SessionManager {
       session.resuming = false;
     }
     this.setStatus(session, 'idle');
+    this.warn(session, mcpWarnings);
     return { ...info };
   }
 
@@ -503,15 +524,24 @@ export class SessionManager {
   }
 
   /** Load the ACP session of a Session that resumes, or open a new one if it has no conversation. */
-  private async openAcpSession({ client, info, prompted }: TrackedSession) {
+  private async openAcpSession(
+    { client, info, prompted }: TrackedSession,
+    mcpServers: McpServer[],
+  ): Promise<OpenedSession> {
     if (prompted) {
       if (!client.supportsLoadSession) throw new Error('Harness cannot load an earlier session');
-      return (await client.loadSession(info.acpSessionId!, info.worktreePath)).modes;
+      return client.loadSession(info.acpSessionId!, info.worktreePath, mcpServers);
     }
     // Claude's adapter saves a session at its first prompt, and cannot load one without.
-    const { sessionId, modes } = await client.newSession(info.worktreePath);
+    const { sessionId, ...opened } = await client.newSession(info.worktreePath, mcpServers);
     info.acpSessionId = sessionId;
-    return modes;
+    return opened;
+  }
+
+  /** Report problems that do not stop the Session, in one event: the UI shows only the last one. */
+  private warn({ info }: TrackedSession, warnings: string[]): void {
+    if (warnings.length === 0) return;
+    this.emit({ type: 'session:error', sessionId: info.id, message: warnings.join(' ') });
   }
 
   /** Best-effort removal of a worktree that no Session ever used. */

@@ -28,7 +28,8 @@ ul {
 }
 
 button,
-input {
+input,
+textarea {
   font: inherit;
   color: inherit;
   padding: 0.4rem 0.7rem;
@@ -622,6 +623,109 @@ main > header button,
   font-family: monospace;
 }
 
+.environment-open {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.environment-open[aria-current='true'] {
+  border-color: var(--accent);
+}
+
+.environment-open .badge {
+  border-color: #8a4b00;
+  color: #8a4b00;
+}
+
+/* No `display` here: it would show the view while it is hidden. */
+.environment {
+  flex: 1;
+  min-height: 0;
+  /* Room for the focus outlines, which `overflow` would cut off. */
+  margin: 0 -4px;
+  padding: 4px;
+  overflow: auto;
+}
+
+.environment > * {
+  max-width: 90ch;
+}
+
+.environment :is(form, section) {
+  margin-top: 1.25rem;
+}
+
+.environment h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.environment form > p {
+  margin: 0.5rem 0;
+}
+
+.environment :is(form, section) > ul:not(.diff-warning ul) > li {
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.environment li label,
+.environment-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.environment-row code {
+  flex: 1;
+}
+
+.environment-row button {
+  padding: 0.15rem 0.5rem;
+  font-size: 0.85rem;
+}
+
+.environment-row .environment-blocked {
+  color: #8a4b00;
+}
+
+.environment :is(code, .meta) {
+  overflow-wrap: anywhere;
+}
+
+.environment summary {
+  color: var(--muted);
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.environment pre {
+  max-height: 20rem;
+  margin: 0.25rem 0;
+  padding: 0.75rem;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.environment textarea {
+  display: block;
+  width: 100%;
+  margin: 0.5rem 0;
+  font: 0.9rem/1.5 ui-monospace, monospace;
+  resize: vertical;
+}
+
+.environment-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
 .empty {
   margin: auto;
   color: var(--muted);
@@ -662,8 +766,17 @@ main > header button,
   }
 
   /* iOS zooms into inputs below 16px. */
-  input {
+  input,
+  .environment textarea {
     font-size: 16px;
+  }
+
+  .environment-row {
+    flex-wrap: wrap;
+  }
+
+  .environment-row code {
+    flex-basis: 100%;
   }
 
   .session-close {

@@ -4,10 +4,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import { EnvManager } from '../src/env-manager.ts';
 import { createDaemonServer, type DaemonServerOptions } from '../src/server.ts';
 import { SessionManager } from '../src/session-state.ts';
 import { SessionStore } from '../src/store.ts';
-import type { CheckpointHistoryEntry, DaemonEvent, SessionDiff, SessionInfo } from '../src/types.ts';
+import type {
+  CheckpointHistoryEntry,
+  DaemonEvent,
+  EnvReport,
+  Rule,
+  SessionDiff,
+  SessionInfo,
+} from '../src/types.ts';
 import { DirtyWorktreeError, WorktreeManager } from '../src/worktree-manager.ts';
 import { createTempDir, createTempRepo, createUnbornRepo, git } from './git-repo.ts';
 
@@ -33,9 +41,15 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     const worktreeRoot = createTempDir();
     const worktreeManager = new WorktreeManager(worktreeRoot);
     const store = createStore();
-    const sessionManager = new SessionManager(worktreeManager, store, { cancelTimeoutMs });
+    const homeDir = createTempDir();
+    const envManager = new EnvManager(homeDir, store);
+    const sessionManager = new SessionManager(worktreeManager, store, {
+      cancelTimeoutMs,
+      loadMcpServers: () => envManager.loadMcpServers(),
+    });
     const daemon = createDaemonServer({
       sessionManager,
+      envManager,
       defaultHarness: {
         name: 'fake',
         spawn: { ...defaultHarness.spawn, env: { FAKE_HARNESS_DIR: createTempDir() } },
@@ -49,6 +63,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
       port,
       baseUrl: `http://127.0.0.1:${port}`,
       wsUrl: `ws://127.0.0.1:${port}/ws`,
+      homeDir,
       repo,
       worktreeRoot,
       worktreeManager,
@@ -137,10 +152,12 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     const remote = { host: '0.0.0.0', authToken: 'secret-token' };
 
     it('requires bearer token auth over HTTP', async () => {
+      const store = createStore();
       expect(() =>
         createDaemonServer({
           host: '0.0.0.0',
-          sessionManager: new SessionManager(new WorktreeManager('/unused'), createStore()),
+          sessionManager: new SessionManager(new WorktreeManager('/unused'), store),
+          envManager: new EnvManager('/unused', store),
           defaultHarness,
           defaultRepoPath: '/unused',
         }),
@@ -1088,6 +1105,125 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
       expect((await resolve(baseUrl, id, approval)).status).toBe(202);
       await waitForIdle(events);
       expect(outputOf(events)).toBe('Permission: once');
+    });
+  });
+
+  // env-manager.test.ts tests what happens on disk.
+  describe('shared environment', () => {
+    const writeMcp = (homeDir: string, mcpServers: unknown) => {
+      fs.mkdirSync(path.join(homeDir, '.agents'), { recursive: true });
+      fs.writeFileSync(path.join(homeDir, '.agents', 'mcp.json'), JSON.stringify({ mcpServers }));
+    };
+    const putRule = (baseUrl: string, name: string, body: unknown) =>
+      fetch(`${baseUrl}/api/env/rules/${name}`, { method: 'PUT', body: JSON.stringify(body) });
+
+    it('asks for consent before it creates or syncs anything', async () => {
+      const { baseUrl, homeDir } = await startDaemon();
+      fs.mkdirSync(path.join(homeDir, '.claude'));
+      const env = (await (await fetch(`${baseUrl}/api/env`)).json()) as EnvReport;
+      expect(env.consent).toBeNull();
+      expect(env.targets.map(({ status }) => status)).toEqual(['missing', 'missing']);
+      expect((await postJson(`${baseUrl}/api/env/sync`, {})).status).toBe(409);
+      expect(fs.readdirSync(homeDir)).toEqual(['.claude']);
+
+      const consentUrl = `${baseUrl}/api/env/consent`;
+      const [skill, link] = env.targets.map((target) => target.path);
+      const bad = [
+        {},
+        { accept: [skill] },
+        { accept: 'all', skip: [] },
+        { accept: [1], skip: [] },
+        { decline: 'yes' },
+        { accept: [path.join(homeDir, 'other')], skip: [] },
+      ];
+      for (const body of bad) expect((await postJson(consentUrl, body)).status).toBe(400);
+      expect(fs.readdirSync(homeDir)).toEqual(['.claude']);
+
+      const accepted = await postJson(consentUrl, { accept: [skill], skip: [link] });
+      expect(accepted.status).toBe(200);
+      expect(await accepted.json()).toMatchObject({ consent: 'accepted' });
+      expect(fs.existsSync(skill)).toBe(true);
+      expect(fs.existsSync(link)).toBe(false);
+
+      expect((await postJson(`${baseUrl}/api/env/sync`, { targets: 'all' })).status).toBe(400);
+      expect((await postJson(`${baseUrl}/api/env/sync`, { targets: [link] })).status).toBe(200);
+      expect(fs.readlinkSync(link)).toBe(path.dirname(skill));
+
+      expect(await (await postJson(consentUrl, { decline: true })).json()).toMatchObject({ consent: 'declined' });
+      expect((await postJson(`${baseUrl}/api/env/sync`, {})).status).toBe(409);
+    });
+
+    it('reads and saves rules by name only, and refuses an outdated revision', async () => {
+      const { baseUrl } = await startDaemon();
+      const rule = (await (await fetch(`${baseUrl}/api/env/rules/instructions`)).json()) as Rule;
+      expect(rule).toMatchObject({ exists: false, revision: null, content: '' });
+
+      const saved = await putRule(baseUrl, 'instructions', { content: 'Be brief', expectedRevision: null });
+      expect(saved.status).toBe(200);
+      expect(fs.readFileSync(rule.path, 'utf8')).toBe('Be brief');
+      const stale = await putRule(baseUrl, 'instructions', { content: 'Other', expectedRevision: null });
+      expect(stale.status).toBe(409);
+      expect(await errorOf(stale)).toContain('changed on disk');
+
+      for (const name of ['other', 'constructor', '..%2F..%2F.bashrc']) {
+        expect((await fetch(`${baseUrl}/api/env/rules/${name}`)).status).toBe(400);
+        expect((await putRule(baseUrl, name, { content: '', expectedRevision: null })).status).toBe(400);
+      }
+      for (const body of [{ content: 'x' }, { expectedRevision: null }, { content: 1, expectedRevision: null }]) {
+        expect((await putRule(baseUrl, 'instructions', body)).status).toBe(400);
+      }
+      expect(fs.readFileSync(rule.path, 'utf8')).toBe('Be brief');
+    });
+
+    it('gives the shared MCP servers to session/new and session/load, and names the ones it skips', async () => {
+      const { baseUrl, wsUrl, homeDir } = await startDaemon({
+        defaultHarness: {
+          name: 'fake',
+          spawn: {
+            command: 'node',
+            args: [fakeHarnessPath, '--mcp-http'],
+            env: { FAKE_HARNESS_DIR: createTempDir() },
+          },
+        },
+      });
+      const { events } = await openWs(wsUrl);
+      writeMcp(homeDir, {
+        files: { command: 'mcp-files', args: ['--root', '/'], env: { MODE: 'read' } },
+        docs: { url: 'https://docs.example/mcp' },
+        old: { type: 'sse', url: 'https://old.example/sse' },
+        broken: {},
+      });
+      const session = await createSession(baseUrl);
+      const files = { name: 'files', command: 'mcp-files', args: ['--root', '/'], env: [{ name: 'MODE', value: 'read' }] };
+      const docs = { type: 'http', name: 'docs', url: 'https://docs.example/mcp', headers: [] };
+      await vi.waitFor(() => expect(errorsOf(events)).toHaveLength(1));
+      expect(errorsOf(events)[0]).toContain('"broken" is skipped: command');
+      expect(errorsOf(events)[0]).toContain('"old" is skipped: the Harness does not support its transport');
+      // Only a warning.
+      expect((await listSessions(baseUrl))[0].status).toBe('idle');
+      await runPrompt(baseUrl, session.id, 'mcp');
+      await vi.waitFor(() => expect(JSON.parse(outputOf(events))).toEqual([files, docs]));
+
+      // Read again for the resumed Session.
+      writeMcp(homeDir, { later: { command: 'mcp-later' } });
+      await postJson(`${baseUrl}/api/sessions/${session.id}/prompt`, { text: 'crash' });
+      await vi.waitFor(async () => expect((await listSessions(baseUrl))[0].status).toBe('errored'));
+      expect((await postJson(`${baseUrl}/api/sessions/${session.id}/resume`, {})).status).toBe(200);
+      events.length = 0;
+      await runPrompt(baseUrl, session.id, 'mcp');
+      const later = { name: 'later', command: 'mcp-later', args: [], env: [] };
+      await vi.waitFor(() => expect(JSON.parse(outputOf(events))).toEqual([later]));
+      expect(errorsOf(events)).toEqual([]);
+    });
+
+    it('leaves out HTTP servers for a Harness without MCP capabilities', async () => {
+      const { baseUrl, wsUrl, homeDir } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      writeMcp(homeDir, { docs: { url: 'https://docs.example/mcp' } });
+      const session = await createSession(baseUrl);
+      await runPrompt(baseUrl, session.id, 'mcp');
+      await vi.waitFor(() => expect(outputOf(events)).toBe('[]'));
+      expect(errorsOf(events)).toEqual([expect.stringContaining('"docs" is skipped')]);
     });
   });
 

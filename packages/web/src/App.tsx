@@ -4,10 +4,12 @@ import {
   DaemonRequestError,
   type DaemonClient,
   type DaemonEvent,
+  type EnvReport,
   type SessionInfo,
   type SessionStatus,
 } from './daemon-client';
 import { DiffView, type Attachment } from './DiffView';
+import { EnvironmentView } from './EnvironmentView';
 import { HistoryView } from './HistoryView';
 import { PermissionView } from './PermissionView';
 import { PlanView } from './PlanView';
@@ -61,6 +63,8 @@ interface State {
   closedIds: string[];
   /** Counts focus changes made by the user, so a new Session can tell if one happened. */
   userSwitches: number;
+  /** The Environment is on screen instead of the focused Session. */
+  envOpen: boolean;
 }
 
 type Action =
@@ -69,6 +73,7 @@ type Action =
   | { type: 'created'; session: SessionInfo; userSwitchesAtStart: number }
   | { type: 'focus'; sessionId: string }
   | { type: 'focusStep'; step: 1 | -1 }
+  | { type: 'showEnv'; open: boolean }
   | { type: 'draft'; sessionId: string; draft: string }
   | { type: 'promptSending'; sessionId: string }
   | { type: 'promptSent'; sessionId: string; draft: string; attachments: Attachment[] }
@@ -77,7 +82,13 @@ type Action =
   | { type: 'decided'; sessionId: string; checkpointId: string | null }
   | { type: 'confirmForceClose'; sessionId: string; confirm: boolean };
 
-const initialState: State = { sessions: [], focusedId: null, closedIds: [], userSwitches: 0 };
+const initialState: State = {
+  sessions: [],
+  focusedId: null,
+  closedIds: [],
+  userSwitches: 0,
+  envOpen: false,
+};
 
 function patch(state: State, sessionId: string, change: (view: SessionView) => Partial<SessionView>): State {
   return {
@@ -130,7 +141,9 @@ function reducer(state: State, action: Action): State {
       const next = patch(addSessions(state, [session]), session.id, ({ info }) =>
         info.status === 'initializing' ? { info: session } : {},
       );
-      return state.userSwitches === userSwitchesAtStart ? { ...next, focusedId: session.id } : next;
+      return state.userSwitches === userSwitchesAtStart
+        ? { ...next, focusedId: session.id, envOpen: false }
+        : next;
     }
 
     case 'session:chunk':
@@ -158,15 +171,24 @@ function reducer(state: State, action: Action): State {
     }
 
     case 'focus':
-      return { ...state, focusedId: action.sessionId, userSwitches: state.userSwitches + 1 };
+      return {
+        ...state,
+        focusedId: action.sessionId,
+        userSwitches: state.userSwitches + 1,
+        envOpen: false,
+      };
 
     case 'focusStep': {
-      const { sessions, focusedId } = state;
-      if (sessions.length < 2) return state;
+      const { sessions, focusedId, envOpen } = state;
+      // From the Environment, also a single Session is somewhere to go.
+      if (sessions.length < (envOpen ? 1 : 2)) return state;
       const index = sessions.findIndex(({ info }) => info.id === focusedId);
       const next = sessions[(index + action.step + sessions.length) % sessions.length];
-      return { ...state, focusedId: next.info.id, userSwitches: state.userSwitches + 1 };
+      return { ...state, focusedId: next.info.id, userSwitches: state.userSwitches + 1, envOpen: false };
     }
+
+    case 'showEnv':
+      return { ...state, envOpen: action.open, userSwitches: state.userSwitches + 1 };
 
     case 'draft':
       return patch(state, action.sessionId, () => ({ draft: action.draft }));
@@ -246,8 +268,12 @@ export function App({ client }: AppProps) {
   const newNameRef = useRef<HTMLInputElement>(null);
   const lastResumedId = useRef<string>(null);
 
-  const { sessions, focusedId, closedIds, userSwitches } = state;
-  const focused = sessions.find(({ info }) => info.id === focusedId);
+  const [env, setEnv] = useState<EnvReport>();
+  const [envError, setEnvError] = useState<string | null>(null);
+
+  const { sessions, focusedId, closedIds, userSwitches, envOpen } = state;
+  /** The Session on screen. Unset behind the Environment, so that no shortcut can act on it there. */
+  const focused = envOpen ? undefined : sessions.find(({ info }) => info.id === focusedId);
   const checkpoint = focused?.info.checkpoint;
   const checkpointId = checkpoint?.id;
   const undecided = checkpointId !== undefined && checkpointId !== focused?.decidedId;
@@ -305,6 +331,17 @@ export function App({ client }: AppProps) {
     [focusedId],
   );
 
+  const loadEnv = useCallback(async () => {
+    try {
+      const report = await client.getEnv();
+      setEnv(report);
+      setEnvError(null);
+      return report;
+    } catch (err) {
+      setEnvError(errorText(err, 'Failed to load the environment'));
+    }
+  }, [client]);
+
   useEffect(() => {
     let active = true;
     client
@@ -315,12 +352,27 @@ export function App({ client }: AppProps) {
       .catch((err) => {
         if (active) setAppError(errorText(err, 'Failed to load Sessions'));
       });
+    // The first run: ask for consent.
+    void loadEnv().then((report) => {
+      if (active && report?.consent === null) dispatch({ type: 'showEnv', open: true });
+    });
     const unsubscribe = client.subscribe(dispatch);
     return () => {
       active = false;
       unsubscribe();
     };
-  }, [client]);
+  }, [client, loadEnv]);
+
+  useEffect(() => {
+    if (!envOpen) return;
+    return () => {
+      // The Environment closed with the focus still in it; do not strand keyboard users.
+      const { activeElement } = document;
+      if (activeElement === document.body || activeElement?.closest('[hidden]')) {
+        (promptRef.current ?? newNameRef.current)?.focus();
+      }
+    };
+  }, [envOpen]);
 
   useEffect(() => {
     const timer = setTimeout(() => setReadableId(checkpointId), APPROVE_GUARD_MS);
@@ -482,7 +534,7 @@ export function App({ client }: AppProps) {
         <nav aria-label="Sessions">
           <ul>
             {sessions.map(({ info, error, confirmForceClose }) => {
-              const isFocused = info.id === focusedId;
+              const isFocused = info.id === focused?.info.id;
               return (
                 <li key={info.id} className="session-row">
                   <button
@@ -536,10 +588,35 @@ export function App({ client }: AppProps) {
             <kbd>Alt</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> switches Sessions
           </p>
         )}
+        <button
+          type="button"
+          className="environment-open"
+          aria-current={envOpen ? 'true' : undefined}
+          onClick={() => {
+            dispatch({ type: 'showEnv', open: true });
+            void loadEnv();
+          }}
+        >
+          Environment
+          {env && env.warnings.length > 0 && (
+            <span className="badge">
+              {env.warnings.length} {env.warnings.length === 1 ? 'warning' : 'warnings'}
+            </span>
+          )}
+        </button>
       </aside>
 
       <main>
-        {focused ? (
+        <EnvironmentView
+          client={client}
+          isOpen={envOpen}
+          report={env}
+          loadError={envError}
+          onReport={setEnv}
+          onReload={loadEnv}
+          onClose={() => dispatch({ type: 'showEnv', open: false })}
+        />
+        {envOpen ? null : focused ? (
           <>
             <header>
               <h2>{focused.info.name}</h2>

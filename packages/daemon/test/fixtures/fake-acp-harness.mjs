@@ -8,6 +8,8 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 /** Where transcripts survive this process. Without it, no session can be loaded again. */
 const transcriptDir = process.env.FAKE_HARNESS_DIR;
 let sessionCwd;
+/** What the client sent with the last `session/new` or `session/load`. */
+let mcpServers;
 let mode = 'default';
 /** The last Plan was rejected; the next prompt is feedback on it. */
 let revising = false;
@@ -134,6 +136,11 @@ async function handlePrompt(sessionId, text) {
     process.stderr.write('fake harness crashed\n');
     process.exit(3);
   }
+  if (text === 'mcp') {
+    // Not in the transcript, so that a replay cannot pass for the servers of `session/load`.
+    sayAgain(sessionId, JSON.stringify(mcpServers));
+    return;
+  }
   if (revising) {
     if (await proposePlan(sessionId, `Revised in ${mode} mode: ${text}`)) writeFile('planned.txt', 'revised');
     return;
@@ -231,7 +238,10 @@ rl.on('line', (line) => {
   if (msg.method === 'initialize') {
     respond({
       protocolVersion: 1,
-      agentCapabilities: { loadSession: !process.argv.includes('--no-load') },
+      agentCapabilities: {
+        loadSession: !process.argv.includes('--no-load'),
+        ...(process.argv.includes('--mcp-http') && { mcpCapabilities: { http: true } }),
+      },
       agentInfo: { name: 'fake-harness', version: '0.1.0' },
     });
     return;
@@ -239,6 +249,7 @@ rl.on('line', (line) => {
 
   if (msg.method === 'session/new') {
     sessionCwd = msg.params.cwd;
+    mcpServers = msg.params.mcpServers;
     respond({ sessionId: `fake-session-${randomUUID()}`, modes: modes() });
     return;
   }
@@ -250,6 +261,7 @@ rl.on('line', (line) => {
       return;
     }
     sessionCwd = cwd;
+    mcpServers = msg.params.mcpServers;
     update(sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'old prompt' } });
     const lines = readFileSync(transcriptOf(sessionId), 'utf8').split('\n').filter(Boolean);
     for (const line of lines) sayAgain(sessionId, JSON.parse(line));

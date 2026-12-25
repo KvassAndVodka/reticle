@@ -259,6 +259,30 @@ describe('daemon restart', () => {
     expect(await list(third.baseUrl)).toEqual([]);
   });
 
+  it('links new shared skills at startup, only after consent', async () => {
+    const { home, start } = setUp();
+    const skills = path.join(home, '.agents', 'skills');
+    const links = path.join(home, '.claude', 'skills');
+    const addSkill = (name: string) => {
+      fs.mkdirSync(path.join(skills, name), { recursive: true });
+      fs.writeFileSync(path.join(skills, name, 'SKILL.md'), name);
+    };
+    fs.mkdirSync(path.join(home, '.claude'));
+    addSkill('first');
+    await (await start()).stop('SIGTERM');
+
+    const second = await start();
+    expect(fs.existsSync(links)).toBe(false);
+    const accept = [path.join(links, 'first')];
+    expect((await post(`${second.baseUrl}/api/env/consent`, { accept, skip: [] })).status).toBe(200);
+    await second.stop('SIGTERM');
+
+    addSkill('second');
+    await start();
+    expect(fs.readdirSync(links).sort()).toEqual(['first', 'second']);
+    expect(fs.realpathSync(path.join(links, 'second'))).toBe(path.join(skills, 'second'));
+  });
+
   it('does not start a second daemon on the same data', async () => {
     const { env, start } = setUp();
     const { baseUrl } = await start();

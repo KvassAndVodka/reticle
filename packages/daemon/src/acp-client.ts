@@ -9,6 +9,8 @@ import {
   PROTOCOL_VERSION,
   type ClientConnection,
   type LoadSessionResponse,
+  type McpCapabilities,
+  type McpServer,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionModeState,
@@ -45,6 +47,12 @@ export interface AcpClientOptions {
   startupTimeoutMs?: number;
   /** For `session/load`, which replays the whole conversation. */
   loadTimeoutMs?: number;
+}
+
+export interface OpenedSession {
+  modes?: SessionModeState;
+  /** Names of the MCP servers left out, because the Harness does not support their transport. */
+  skippedMcpServers: string[];
 }
 
 const STDERR_TAIL_CHARS = 2048;
@@ -90,6 +98,7 @@ export class AcpClient {
   private closing?: Promise<void>;
   private stderrTail = '';
   private canLoadSession = false;
+  private mcpCapabilities: McpCapabilities = {};
   /** While `session/load` is in flight, mode updates are history, not the current mode. */
   private isLoading = false;
 
@@ -126,6 +135,7 @@ export class AcpClient {
         );
       }
       this.canLoadSession = agentCapabilities?.loadSession ?? false;
+      this.mcpCapabilities = agentCapabilities?.mcpCapabilities ?? {};
     } catch (err) {
       await this.close();
       throw err;
@@ -136,14 +146,15 @@ export class AcpClient {
    * Call ACP `session/new` for `cwd` and return the Harness's session id, and its modes if it has any.
    * Leaves no process behind on failure.
    */
-  async newSession(cwd: string): Promise<{ sessionId: string; modes?: SessionModeState }> {
+  async newSession(cwd: string, mcpServers: McpServer[] = []): Promise<OpenedSession & { sessionId: string }> {
     const connection = this.requireConnection();
+    const { supported, skippedMcpServers } = this.filterMcpServers(mcpServers);
     try {
       const { sessionId, modes } = await this.withTimeout(
-        connection.agent.request(methods.agent.session.new, { cwd, mcpServers: [] }),
+        connection.agent.request(methods.agent.session.new, { cwd, mcpServers: supported }),
         'create a session',
       );
-      return { sessionId, modes: modes ?? undefined };
+      return { sessionId, modes: modes ?? undefined, skippedMcpServers };
     } catch (err) {
       await this.close();
       throw err;
@@ -154,8 +165,9 @@ export class AcpClient {
    * Call ACP `session/load` to continue an earlier session. The Harness first streams its whole
    * conversation again. Leaves no process behind on failure.
    */
-  async loadSession(acpSessionId: string, cwd: string): Promise<{ modes?: SessionModeState }> {
+  async loadSession(acpSessionId: string, cwd: string, mcpServers: McpServer[] = []): Promise<OpenedSession> {
     const connection = this.requireConnection();
+    const { supported, skippedMcpServers } = this.filterMcpServers(mcpServers);
     this.isLoading = true;
     try {
       // The SDK also lets a Harness answer without a result.
@@ -163,12 +175,12 @@ export class AcpClient {
         connection.agent.request(methods.agent.session.load, {
           sessionId: acpSessionId,
           cwd,
-          mcpServers: [],
+          mcpServers: supported,
         }),
         'load the session',
         this.loadTimeoutMs,
       );
-      return { modes: response?.modes ?? undefined };
+      return { modes: response?.modes ?? undefined, skippedMcpServers };
     } catch (err) {
       await this.close();
       throw err;
@@ -292,6 +304,15 @@ export class AcpClient {
       once(child.stderr, 'close').catch(() => {}),
     );
     return connection;
+  }
+
+  /** ACP requires every Harness to support stdio. The other transports are optional. */
+  private filterMcpServers(servers: McpServer[]): { supported: McpServer[]; skippedMcpServers: string[] } {
+    const isSupported = (server: McpServer) => !('type' in server) || this.mcpCapabilities[server.type] === true;
+    return {
+      supported: servers.filter(isSupported),
+      skippedMcpServers: servers.filter((server) => !isSupported(server)).map(({ name }) => name),
+    };
   }
 
   private notifyMode(modeId: string): void {

@@ -98,6 +98,49 @@ export interface SessionDiff {
   unchecked: string[];
 }
 
+/** Something that Reticle can create in the user's home folder. */
+export type EnvTarget = {
+  /** Absolute path of what gets created. It also identifies the target. */
+  path: string;
+  /** The Harness that reads it. Unset when all of them do. */
+  harness?: string;
+  /** `blocked`: something else is there, and Reticle leaves it alone. */
+  status: 'missing' | 'present' | 'blocked';
+  /** The user decided about it, or it was there before. Never created again without being asked. */
+  handled: boolean;
+} & (
+  /** After consent, a new `skill-link` is created without asking. */
+  | { kind: 'skill-link' | 'link'; source: string }
+  | { kind: 'file'; content: string }
+);
+
+export interface EnvReport {
+  /** Null until the user decides. */
+  consent: 'accepted' | 'declined' | null;
+  targets: EnvTarget[];
+  warnings: string[];
+  /** What the user can add to their own files, because Reticle does not edit them. */
+  suggestions: Array<{ message: string; snippet: string }>;
+  /** Never the command, URL, environment or headers: these can hold secrets. */
+  mcpServers: Array<{ name: string; transport: 'stdio' | 'http' | 'sse' }>;
+  /** Set when the installed Plan skill is older than the one in this version of Reticle. */
+  planSkillUpdate?: { shippedVersion: number; shippedContent: string };
+}
+
+export type RuleName = 'instructions' | 'reticle-plan';
+
+export interface Rule {
+  content: string;
+  exists: boolean;
+  /** Identifies the content on disk. Null when there is no file. */
+  revision: string | null;
+  path: string;
+  /** These three are set for `reticle-plan` only. */
+  shippedVersion?: number;
+  shippedContent?: string;
+  updateAvailable?: boolean;
+}
+
 export type DaemonEvent =
   | { type: 'session:status'; session: SessionInfo }
   /** A new Harness takes over. It can replay the output from the start, so drop what is there. */

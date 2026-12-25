@@ -2,6 +2,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
+import { EnvConflictError, EnvRequestError, type EnvManager } from './env-manager.ts';
 import {
   HarnessStartError,
   SessionNotFoundError,
@@ -19,6 +20,7 @@ export interface DaemonServerOptions {
   /** Repository for Sessions created without a `repoPath`. */
   defaultRepoPath: string;
   sessionManager: SessionManager;
+  envManager: EnvManager;
   defaultHarness: {
     name: string;
     spawn: HarnessSpawnConfig;
@@ -72,8 +74,10 @@ function errorMessage(err: unknown): string {
 
 function errorStatus(err: unknown): number {
   if (err instanceof BadRequestError || err instanceof InvalidRepositoryError) return 400;
+  if (err instanceof EnvRequestError) return 400;
   if (err instanceof SessionNotFoundError) return 404;
   if (err instanceof SessionStateError || err instanceof DirtyWorktreeError) return 409;
+  if (err instanceof EnvConflictError) return 409;
   if (err instanceof HarnessStartError) return 502;
   return 500;
 }
@@ -110,6 +114,14 @@ function parseCheckpointResolution(body: Record<string, unknown>): CheckpointRes
     throw new BadRequestError('Feedback must be non-empty');
   }
   return { checkpointId, decision, feedback };
+}
+
+function parsePaths(body: Record<string, unknown>, key: string): string[] {
+  const value = body[key];
+  if (!Array.isArray(value) || !value.every((each) => typeof each === 'string')) {
+    throw new BadRequestError(`${key} must be an array of paths`);
+  }
+  return value;
 }
 
 export function createDaemonServer(options: DaemonServerOptions) {
@@ -255,6 +267,46 @@ export function createDaemonServer(options: DaemonServerOptions) {
         }
         options.sessionManager.interject(interjectMatch[1], text);
         sendJson(res, 202, { ok: true });
+        return;
+      }
+
+      const { envManager } = options;
+      if (method === 'GET' && url.pathname === '/api/env') {
+        sendJson(res, 200, envManager.getReport());
+        return;
+      }
+
+      if (method === 'POST' && url.pathname === '/api/env/consent') {
+        const body = await readJsonBody(req);
+        if (body.decline !== undefined && body.decline !== true) {
+          throw new BadRequestError('decline must be true');
+        }
+        const report = body.decline
+          ? envManager.decline()
+          : envManager.accept(parsePaths(body, 'accept'), parsePaths(body, 'skip'));
+        sendJson(res, 200, report);
+        return;
+      }
+
+      if (method === 'POST' && url.pathname === '/api/env/sync') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, envManager.sync(body.targets === undefined ? [] : parsePaths(body, 'targets')));
+        return;
+      }
+
+      const ruleMatch = url.pathname.match(/^\/api\/env\/rules\/([^/]+)$/);
+      if (method === 'GET' && ruleMatch) {
+        sendJson(res, 200, envManager.getRule(ruleMatch[1]));
+        return;
+      }
+
+      if (method === 'PUT' && ruleMatch) {
+        const { content, expectedRevision } = await readJsonBody(req);
+        if (typeof content !== 'string') throw new BadRequestError('content must be a string');
+        if (expectedRevision !== null && typeof expectedRevision !== 'string') {
+          throw new BadRequestError('expectedRevision must be a string, or null for a new file');
+        }
+        sendJson(res, 200, envManager.saveRule(ruleMatch[1], content, expectedRevision));
         return;
       }
 

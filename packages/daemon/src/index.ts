@@ -1,5 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
+import { EnvManager } from './env-manager.ts';
 import { createDaemonServer } from './server.ts';
 import { SessionManager } from './session-state.ts';
 import { SessionStore } from './store.ts';
@@ -11,6 +12,14 @@ const authToken = process.env.RETICLE_TOKEN;
 const dataDir = path.join(os.homedir(), '.reticle');
 const defaultHarness = { name: 'claude-code', spawn: { command: 'claude-agent-acp' } };
 
+const store = new SessionStore(path.join(dataDir, 'reticle.db'));
+const envManager = new EnvManager(os.homedir(), store);
+try {
+  if (envManager.isAccepted) envManager.sync();
+} catch (err) {
+  console.error('Could not sync the shared environment:', err);
+}
+
 const daemon = createDaemonServer({
   host,
   port,
@@ -19,9 +28,13 @@ const daemon = createDaemonServer({
   defaultRepoPath: process.env.INIT_CWD ?? process.cwd(),
   sessionManager: new SessionManager(
     new WorktreeManager(path.join(dataDir, 'worktrees')),
-    new SessionStore(path.join(dataDir, 'reticle.db')),
-    { harnesses: { [defaultHarness.name]: defaultHarness.spawn } },
+    store,
+    {
+      harnesses: { [defaultHarness.name]: defaultHarness.spawn },
+      loadMcpServers: () => envManager.loadMcpServers(),
+    },
   ),
+  envManager,
   defaultHarness,
 });
 

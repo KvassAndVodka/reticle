@@ -8,6 +8,9 @@ import {
   type CheckpointHistoryEntry,
   type DaemonEvent,
   type DiffFile,
+  type EnvReport,
+  type EnvTarget,
+  type Rule,
   type SessionDiff,
   type SessionInfo,
 } from './daemon-client';
@@ -66,7 +69,19 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
   let resume: () => Response | Promise<Response>;
   /** Answers GET /api/sessions/:id/history. */
   let checkpoints: CheckpointHistoryEntry[];
+  /** Answers GET /api/env, and POST to the paths below it. */
+  let env: EnvReport;
+  let postEnv: (url: string) => Response;
+  /** Answers GET and PUT /api/env/rules/:name. */
+  let rules: Record<string, Rule>;
+  let putRule: (name: string) => Response;
   const fetchStub = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/env') return Response.json(env);
+    if (url.startsWith('/api/env/rules/')) {
+      const name = url.split('/').at(-1)!;
+      return init?.method === 'PUT' ? putRule(name) : Response.json(rules[name]);
+    }
+    if (url.startsWith('/api/env/')) return postEnv(url);
     if (url === '/api/sessions' && init?.method === 'POST') return create();
     if (url === '/api/sessions') return Response.json({ sessions: existing });
     if (init?.method === 'DELETE') return close(url);
@@ -89,6 +104,13 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     getDiff = () => Response.json({}, { status: 404 });
     resume = () => Response.json({ session: one });
     checkpoints = [];
+    env = { consent: 'accepted', targets: [], warnings: [], suggestions: [], mcpServers: [] };
+    postEnv = () => Response.json(env);
+    rules = {
+      instructions: { content: 'Be brief', exists: true, revision: 'r1', path: '/home/me/.agents/AGENTS.md' },
+      'reticle-plan': { content: '# Plan', exists: true, revision: 'p1', path: '/home/me/plan/SKILL.md' },
+    };
+    putRule = (name) => Response.json(rules[name]);
     fetchStub.mockClear();
     vi.stubGlobal('fetch', fetchStub);
     vi.stubGlobal('WebSocket', StubWebSocket);
@@ -655,6 +677,224 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
 
       await user.keyboard('{Alt>}{ArrowUp}{/Alt}');
       await waitFor(() => expect(fetchStub).toHaveBeenLastCalledWith('/api/sessions/sess-1/history'));
+    });
+  });
+
+  describe('Environment', () => {
+    const view = () => screen.queryByRole('region', { name: 'Environment' });
+    const openButton = () => screen.getByRole('button', { name: /^Environment/ });
+    const instructions = () => screen.getByRole('textbox', { name: 'Shared Instructions (AGENTS.md)' });
+    const saveButton = () => screen.getByRole('button', { name: 'Save Shared Instructions (AGENTS.md)' });
+    /** The bodies of all requests with this method and URL. */
+    const sent = (method: string, url: string) =>
+      fetchStub.mock.calls
+        .filter(([calledUrl, init]) => calledUrl === url && init?.method === method)
+        .map(([, init]) => JSON.parse(String(init?.body)));
+
+    const skill: EnvTarget = {
+      path: '/home/me/.agents/skills/reticle-plan/SKILL.md',
+      kind: 'file',
+      content: '# Shipped skill',
+      status: 'missing',
+      handled: false,
+    };
+    const link: EnvTarget = {
+      path: '/home/me/.claude/skills/review\u202e',
+      kind: 'skill-link',
+      harness: 'Claude Code',
+      source: '/home/me/.agents/skills/review',
+      status: 'missing',
+      handled: false,
+    };
+    const taken: EnvTarget = { ...link, path: '/home/me/.claude/CLAUDE.md', kind: 'link', status: 'blocked' };
+
+    async function openEnvironment(...sessions: SessionInfo[]) {
+      const user = await renderWith(...sessions);
+      await user.click(openButton());
+      await waitFor(() => expect(instructions()).toBeEnabled());
+      return user;
+    }
+
+    it('asks for consent on the first run, with one checkbox for each link or file', async () => {
+      env = { ...env, consent: null, targets: [skill, link, taken] };
+      const user = await renderWith(one);
+      const form = await screen.findByRole('form', { name: 'Consent' });
+      expect(focusedName()).toBe('Environment');
+      const boxes = within(form).getAllByRole('checkbox');
+      expect(boxes).toHaveLength(2);
+      for (const box of boxes) expect(box).toBeChecked();
+      expect(form).toHaveTextContent('/home/me/.claude/skills/review\\u{202e}');
+      expect(form).toHaveTextContent('Link to /home/me/.agents/skills/review');
+      expect(form).toHaveTextContent('# Shipped skill');
+      expect(form).toHaveTextContent(/links new skills on its own/);
+      // Not before the user decided.
+      expect(screen.queryByRole('textbox', { name: /Shared Instructions/ })).toBeNull();
+
+      await user.click(boxes[1]);
+      env = { ...env, consent: 'accepted', targets: [{ ...skill, status: 'present' }, { ...link, handled: true }] };
+      await user.click(screen.getByRole('button', { name: 'Accept selected' }));
+      expect(sent('POST', '/api/env/consent')).toEqual([{ accept: [skill.path], skip: [link.path] }]);
+
+      const status = await screen.findByRole('region', { name: 'Sync status' });
+      expect(within(status).getAllByRole('listitem')[0]).toHaveTextContent('Shared');
+      await user.click(within(status).getByRole('button', { name: /^Create .*review/ }));
+      await user.click(screen.getByRole('button', { name: 'Sync now' }));
+      expect(sent('POST', '/api/env/sync')).toEqual([{ targets: [link.path] }, {}]);
+    });
+
+    it('declines, goes back to the Session, and stays closed from then on', async () => {
+      env = { ...env, consent: null, targets: [skill] };
+      const user = await renderWith(one);
+      const decline = await screen.findByRole('button', { name: 'Decline / Skip for now' });
+      env = { ...env, consent: 'declined' };
+      await user.click(decline);
+      expect(sent('POST', '/api/env/consent')).toEqual([{ decline: true }]);
+      await waitFor(() => expect(view()).toBeNull());
+      expect(focusedName()).toBe('Task 1');
+      expect(promptInput()).toHaveFocus();
+
+      cleanup();
+      await renderWith(one);
+      await waitFor(() => expect(focusedName()).toBe('Task 1'));
+      expect(view()).toBeNull();
+      // The user can still change their mind.
+      await user.click(openButton());
+      expect(screen.getByRole('button', { name: 'Accept selected' })).toBeEnabled();
+    });
+
+    it('stays on the consent screen when the daemon refuses, and loads the list again', async () => {
+      env = { ...env, consent: null, targets: [skill, link] };
+      const user = await renderWith();
+      const accept = await screen.findByRole('button', { name: 'Accept selected' });
+      postEnv = () => Response.json({ error: 'Reticle did not offer to create it' }, { status: 400 });
+      env = { ...env, targets: [skill] };
+      await user.click(accept);
+      expect(await screen.findByRole('alert')).toHaveTextContent('did not offer');
+      await waitFor(() => expect(screen.getAllByRole('checkbox', { name: /home/ })).toHaveLength(1));
+    });
+
+    it('never approves, rejects or interrupts a Session behind it', async () => {
+      const asking: SessionInfo = {
+        ...one,
+        status: 'waiting',
+        checkpoint: { id: 'cp-1', kind: 'permission', title: 'Run a command' },
+      };
+      const user = await renderWith(asking);
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled());
+      await user.click(openButton());
+      expect(screen.queryByRole('region', { name: 'Permission request' })).toBeNull();
+      expect(screen.queryAllByRole('button', { current: true })).toEqual([openButton()]);
+      const press = () => user.keyboard('{Alt>}a{/Alt}{Alt>}å{/Alt}{Alt>}r{/Alt}{Escape}');
+      await press();
+      await waitFor(() => expect(instructions()).toBeEnabled());
+      await user.click(instructions());
+      await press();
+      // Also not a Plan, which has no delay before the approval.
+      const checkpoint: Checkpoint = { id: 'cp-2', kind: 'plan', plan: '# Plan' };
+      emit({ type: 'session:status', session: { ...one, status: 'waiting', checkpoint } });
+      await press();
+      emitStatus('running');
+      await press();
+      expect(bodiesOf('checkpoint')).toEqual([]);
+      expect(bodiesOf('interject')).toEqual([]);
+
+      // Back on screen, a request is guarded again like a new one.
+      emit({ type: 'session:status', session: asking });
+      await user.click(screen.getByRole('button', { name: 'Back to Sessions' }));
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled());
+      await user.keyboard('{Alt>}a{/Alt}');
+      expect(bodiesOf('checkpoint')).toEqual([{ checkpointId: 'cp-1', decision: 'approve' }]);
+    });
+
+    it('does not resume a disconnected Session behind it', async () => {
+      env = { ...env, consent: null };
+      await renderWith({ ...one, status: 'disconnected' });
+      await screen.findByRole('form', { name: 'Consent' });
+      await act(() => new Promise((done) => setTimeout(done, 350)));
+      expect(fetchStub.mock.calls.some(([url]) => url.endsWith('/resume'))).toBe(false);
+    });
+
+    it('shows warnings, manual steps and MCP servers, and counts only the warnings', async () => {
+      env = {
+        ...env,
+        targets: [taken],
+        warnings: ['/home/me/a\u202e is a broken link', 'MCP server "x" is skipped'],
+        suggestions: [{ message: 'Add this line:', snippet: '@~/.agents/AGENTS.md' }],
+        mcpServers: [{ name: 'docs', transport: 'http' }],
+      };
+      const user = await renderWith(one);
+      await waitFor(() => expect(openButton()).toHaveTextContent('2 warnings'));
+      expect(view()).toBeNull();
+      await user.click(openButton());
+      expect(screen.getByRole('region', { name: 'Warnings' })).toHaveTextContent('/home/me/a\\u{202e} is a broken');
+      expect(screen.getByRole('region', { name: 'Suggestions' })).toHaveTextContent('@~/.agents/AGENTS.md');
+      expect(screen.getByRole('region', { name: 'MCP servers' })).toHaveTextContent('docs http');
+      const status = screen.getByRole('region', { name: 'Sync status' });
+      expect(status).toHaveTextContent('your own file is there');
+      expect(within(status).queryByRole('button')).toBeNull();
+    });
+
+    it('keeps drafts while the user works in Sessions, and saves them', async () => {
+      const user = await openEnvironment(one, two);
+      expect(instructions()).toHaveValue('Be brief');
+      expect(screen.getByRole('textbox', { name: 'Plan Skill (reticle-plan)' })).toHaveValue('# Plan');
+      expect(saveButton()).toBeDisabled();
+      await user.type(instructions(), ' and kind');
+
+      await user.click(within(row(one)).getByText('Task 1'));
+      expect(focusedName()).toBe('Task 1');
+      expect(view()).toBeNull();
+      await user.keyboard('{Alt>}{ArrowDown}{/Alt}');
+      await user.click(openButton());
+      await waitFor(() =>
+        expect(fetchStub.mock.calls.filter(([url]) => url === '/api/env/rules/instructions').length).toBeGreaterThan(1),
+      );
+      expect(instructions()).toHaveValue('Be brief and kind');
+
+      rules.instructions = { ...rules.instructions, content: 'Be brief and kind', revision: 'r2' };
+      await user.click(saveButton());
+      expect(sent('PUT', '/api/env/rules/instructions')).toEqual([
+        { content: 'Be brief and kind', expectedRevision: 'r1' },
+      ]);
+      await waitFor(() => expect(saveButton()).toBeDisabled());
+      expect(instructions()).toHaveValue('Be brief and kind');
+    });
+
+    it.each([
+      ['Keep my draft', 'Be brief!'],
+      ['Discard my draft', 'From my editor'],
+    ])('shows a conflict with the file on disk: %s', async (choice, expected) => {
+      const user = await openEnvironment(one);
+      await user.type(instructions(), '!');
+      rules.instructions = { ...rules.instructions, content: 'From my editor', revision: 'r2' };
+      putRule = () => Response.json({ error: 'AGENTS.md changed on disk' }, { status: 409 });
+      await user.click(saveButton());
+      expect(await screen.findByRole('alert')).toHaveTextContent('changed on disk');
+      expect(await screen.findByText('From my editor')).toBeInTheDocument();
+      expect(instructions()).toHaveValue('Be brief!');
+      expect(saveButton()).toBeDisabled();
+
+      await user.click(screen.getByRole('button', { name: choice }));
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(instructions()).toHaveValue(expected);
+      if (choice === 'Discard my draft') {
+        expect(saveButton()).toBeDisabled();
+        return;
+      }
+      putRule = (name) => Response.json({ ...rules[name], content: expected, revision: 'r3' });
+      await user.click(saveButton());
+      expect(sent('PUT', '/api/env/rules/instructions').at(-1)).toEqual({ content: expected, expectedRevision: 'r2' });
+    });
+
+    it('offers the shipped text of a newer Plan skill', async () => {
+      const update = { shippedVersion: 2, shippedContent: '# Newer Plan skill', updateAvailable: true };
+      rules['reticle-plan'] = { ...rules['reticle-plan'], ...update };
+      await openEnvironment(one);
+      const note = await screen.findByRole('note');
+      expect(note).toHaveTextContent('version 2');
+      expect(note).toHaveTextContent('# Newer Plan skill');
+      expect(screen.getByRole('textbox', { name: 'Plan Skill (reticle-plan)' })).toHaveValue('# Plan');
     });
   });
 
