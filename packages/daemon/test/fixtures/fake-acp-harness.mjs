@@ -1,10 +1,12 @@
-import { writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-let sessionCounter = 0;
+/** Where transcripts survive this process. Without it, no session can be loaded again. */
+const transcriptDir = process.env.FAKE_HARNESS_DIR;
 let sessionCwd;
 let mode = 'default';
 /** The last Plan was rejected; the next prompt is feedback on it. */
@@ -25,8 +27,26 @@ function update(sessionId, body) {
   send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: body } });
 }
 
-function say(sessionId, text) {
+function sayAgain(sessionId, text) {
   update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+}
+
+const transcriptOf = (sessionId) => path.join(transcriptDir, `${sessionId}.jsonl`);
+
+/** Add chunks to the transcript. The first prompt creates it, as in Claude's adapter. */
+function remember(sessionId, ...chunks) {
+  if (transcriptDir) appendFileSync(transcriptOf(sessionId), chunks.map((text) => `${JSON.stringify(text)}\n`).join(''));
+}
+
+function say(sessionId, text) {
+  remember(sessionId, text);
+  sayAgain(sessionId, text);
+}
+
+function modes() {
+  const availableModes = [{ id: 'default', name: 'Default' }];
+  if (!process.argv.includes('--no-plan-mode')) availableModes.push({ id: 'plan', name: 'Plan' });
+  return { currentModeId: mode, availableModes };
 }
 
 function writeFile(name, content) {
@@ -211,21 +231,33 @@ rl.on('line', (line) => {
   if (msg.method === 'initialize') {
     respond({
       protocolVersion: 1,
-      agentCapabilities: {},
+      agentCapabilities: { loadSession: !process.argv.includes('--no-load') },
       agentInfo: { name: 'fake-harness', version: '0.1.0' },
     });
     return;
   }
 
   if (msg.method === 'session/new') {
-    sessionCounter += 1;
     sessionCwd = msg.params.cwd;
-    const availableModes = [{ id: 'default', name: 'Default' }];
-    if (!process.argv.includes('--no-plan-mode')) availableModes.push({ id: 'plan', name: 'Plan' });
-    respond({
-      sessionId: `fake-session-${sessionCounter}`,
-      modes: { currentModeId: mode, availableModes },
-    });
+    respond({ sessionId: `fake-session-${randomUUID()}`, modes: modes() });
+    return;
+  }
+
+  if (msg.method === 'session/load') {
+    const { sessionId, cwd } = msg.params;
+    if (!transcriptDir || !existsSync(transcriptOf(sessionId))) {
+      respondError(`No conversation found with session ID: ${sessionId}`);
+      return;
+    }
+    sessionCwd = cwd;
+    update(sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'old prompt' } });
+    const lines = readFileSync(transcriptOf(sessionId), 'utf8').split('\n').filter(Boolean);
+    for (const line of lines) sayAgain(sessionId, JSON.parse(line));
+    // History too: a client that takes these for the current mode gets it wrong.
+    for (const currentModeId of ['plan', 'default']) {
+      update(sessionId, { sessionUpdate: 'current_mode_update', currentModeId });
+    }
+    respond({ modes: modes() });
     return;
   }
 
@@ -239,11 +271,13 @@ rl.on('line', (line) => {
   if (msg.method === 'session/prompt') {
     const promptBlocks = Array.isArray(msg.params?.prompt) ? msg.params.prompt : [];
     const promptText = promptBlocks.map((b) => b?.text ?? '').join('');
+    const { sessionId } = msg.params;
+    remember(sessionId);
     // Never ends its turn, not even after session/cancel.
     if (promptText === 'hang' || promptText === 'uncancellable') return;
     const thisTurn = { cancelled: false, ...Promise.withResolvers() };
     turn = thisTurn;
-    handlePrompt(msg.params?.sessionId ?? 'fake-session-1', promptText).then(
+    handlePrompt(sessionId, promptText).then(
       () => respond({ stopReason: thisTurn.cancelled ? 'cancelled' : 'end_turn' }),
       (err) => respondError(err.message),
     );

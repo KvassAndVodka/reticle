@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { AcpClient, type PermissionDecision, type PermissionRequest } from './acp-client.ts';
+import type { SessionStore } from './store.ts';
 import type {
   Checkpoint,
+  CheckpointDecision,
+  CheckpointHistoryEntry,
   DaemonEvent,
   HarnessSpawnConfig,
   SessionDiff,
@@ -40,7 +44,7 @@ export class SessionStateError extends Error {
   }
 }
 
-/** The Harness did not start, or did not open an ACP session. */
+/** The Harness did not start, or did not open or load an ACP session. */
 export class HarnessStartError extends Error {
   constructor(cause: unknown) {
     super(toError(cause).message, { cause });
@@ -51,7 +55,15 @@ export class HarnessStartError extends Error {
 export interface SessionManagerOptions {
   /** How long a Harness can take to end an interrupted turn before it is killed. */
   cancelTimeoutMs?: number;
+  /** How to start each Harness, by name. The store never holds this, because it can hold secrets. */
+  harnesses?: Record<string, HarnessSpawnConfig>;
 }
+
+const DECISIONS = {
+  approve: 'approved',
+  revise: 'revised',
+  reject: 'rejected',
+} as const satisfies Record<CheckpointResolution['decision'], CheckpointDecision>;
 
 interface PendingRequest {
   checkpoint: Checkpoint;
@@ -66,9 +78,16 @@ interface NextPrompt {
 
 interface TrackedSession {
   info: SessionInfo;
+  /** Not started while the Session is `disconnected`. */
   client: AcpClient;
+  /** Unset when this daemon does not know the Harness of a Session from an earlier run. */
+  spawn?: HarnessSpawnConfig;
+  /** The user sent a prompt, so the Harness has a conversation to load. */
+  prompted: boolean;
   /** Set while the user closes the Session. Its Harness going away is then not an error. */
   closing: boolean;
+  /** `initializing` because of resumeSession(), not createSession(). */
+  resuming: boolean;
   /** Permission requests that wait for the user, oldest first. `info.checkpoint` is the first. */
   pending: PendingRequest[];
   /** Sent when the current turn ends: feedback on a Plan, or a text Interjection. */
@@ -96,18 +115,36 @@ function activeStatus({ planMode }: SessionInfo): SessionStatus {
  * - `idle` -> `planning` (in plan mode) or `running`, and back when the turn ends
  * - `planning` or `running` -> `waiting` when a Plan or a permission request arrives
  * - `waiting` -> `planning` or `running` when no request is left to decide, or on an interrupt
- * - any -> `errored`, which is terminal
+ * - any -> `errored`
+ * - `disconnected` (after a daemon restart) or `errored` -> `initializing` when the user resumes
  */
 export class SessionManager {
   private readonly worktreeManager: WorktreeManager;
+  private readonly store: SessionStore;
   private readonly listeners = new Set<DaemonEventListener>();
   private readonly sessions = new Map<string, TrackedSession>();
   private readonly cancelTimeoutMs: number;
   private closed = false;
 
-  constructor(worktreeManager: WorktreeManager, options: SessionManagerOptions = {}) {
+  /** Takes over `store`: brings back its Sessions as `disconnected`, and closes it in closeAll(). */
+  constructor(worktreeManager: WorktreeManager, store: SessionStore, options: SessionManagerOptions = {}) {
     this.worktreeManager = worktreeManager;
+    this.store = store;
     this.cancelTimeoutMs = options.cancelTimeoutMs ?? 45_000;
+
+    store.recoverAfterRestart();
+    for (const { info, prompted } of store.listSessions()) {
+      const spawn = options.harnesses?.[info.harness];
+      this.sessions.set(info.id, {
+        info,
+        client: new AcpClient(spawn ?? { command: '' }),
+        spawn,
+        prompted,
+        closing: false,
+        resuming: false,
+        pending: [],
+      });
+    }
   }
 
   onEvent(listener: DaemonEventListener): () => void {
@@ -159,12 +196,18 @@ export class SessionManager {
       createdAt: new Date().toISOString(),
     };
     const client = new AcpClient({ ...input.spawn, cwd: worktree.worktreePath });
-    const session: TrackedSession = { info, client, closing: false, pending: [] };
+    const session: TrackedSession = {
+      info,
+      client,
+      spawn: input.spawn,
+      prompted: false,
+      closing: false,
+      resuming: false,
+      pending: [],
+    };
     // Track before the next await so closeAll() can always reach the child process.
     this.sessions.set(id, session);
-    client.onUpdate((text) => this.emit({ type: 'session:chunk', sessionId: id, text }));
-    client.onModeChange((modeId) => this.setPlanMode(session, modeId === 'plan'));
-    client.onPermissionRequest((request, signal) => this.handlePermission(session, request, signal));
+    this.listen(session);
     this.emit({ type: 'session:status', session: { ...info } });
 
     try {
@@ -177,6 +220,8 @@ export class SessionManager {
       }
       // A Harness without modes has nothing to switch.
       if (modes && modes.currentModeId !== targetMode) await client.setMode(sessionId, targetMode);
+      this.assertOpen();
+      this.store.insertSession(session);
     } catch (err) {
       await client.close();
       this.sessions.delete(id);
@@ -190,13 +235,78 @@ export class SessionManager {
     return { ...info };
   }
 
+  /**
+   * Start a new Harness for a `disconnected` or `errored` Session, in its worktree, and give it the
+   * earlier conversation. A Session that has a Harness, or is already resuming, stays as it is.
+   * On failure, the Session is `errored`, and the user can resume it again.
+   */
+  async resumeSession(sessionId: string): Promise<SessionInfo> {
+    this.assertOpen();
+    const session = this.requireSession(sessionId);
+    const { info, spawn } = session;
+    if (session.closing) throw new SessionStateError('be resumed', 'closing');
+    if (info.status === 'initializing' && !session.resuming) {
+      throw new SessionStateError('be resumed', info.status);
+    }
+    if (info.status !== 'disconnected' && info.status !== 'errored') return { ...info };
+
+    session.resuming = true;
+    // setStatus() alone never leaves `errored`.
+    info.status = 'initializing';
+    this.setStatus(session, 'initializing');
+    try {
+      if (!existsSync(info.worktreePath)) throw new Error(`Worktree is missing: ${info.worktreePath}`);
+      if (!spawn) throw new Error(`Reticle does not know the Harness "${info.harness}"`);
+      this.emit({ type: 'session:reset', sessionId });
+
+      const previous = session.client;
+      const client = new AcpClient({ ...spawn, cwd: info.worktreePath });
+      // Replaced before the next await, so that closeAll() and runTurns() see the new client.
+      session.client = client;
+      this.listen(session);
+      // Two Harnesses must not work in the same worktree.
+      await previous.close();
+      this.assertOpen();
+      await client.start();
+
+      const { planMode } = info;
+      const modes = await this.openAcpSession(session);
+      const targetMode = planMode ? 'plan' : 'default';
+      // Without a list of modes, still make sure that a Session in plan mode cannot write.
+      if (modes ? modes.currentModeId !== targetMode : planMode) {
+        await client.setMode(info.acpSessionId!, targetMode);
+      }
+      client.onClose((error) => this.fail(session, error ?? new Error('Harness closed')));
+    } catch (err) {
+      await session.client.close();
+      this.fail(session, toError(err));
+      throw new HarnessStartError(err);
+    } finally {
+      session.resuming = false;
+    }
+    this.setStatus(session, 'idle');
+    return { ...info };
+  }
+
+  /** Every Checkpoint of a Session and how the user decided it, oldest first. */
+  getHistory(sessionId: string): CheckpointHistoryEntry[] {
+    this.requireSession(sessionId);
+    return this.store.getHistory(sessionId);
+  }
+
   /** Start a prompt turn. Validates synchronously; the outcome arrives through events. */
   sendPrompt(sessionId: string, text: string): void {
+    this.assertOpen();
     const session = this.requireSession(sessionId);
     const { info } = session;
     if (session.closing) throw new SessionStateError('take a prompt', 'closing');
     if (info.status !== 'idle' || !info.acpSessionId) {
       throw new SessionStateError('take a prompt', info.status);
+    }
+    if (!session.prompted) {
+      // Before the prompt goes out: without this, a resume would drop the conversation.
+      this.store.updateSession({ info, prompted: true });
+      session.prompted = true;
     }
 
     this.setStatus(session, activeStatus(info));
@@ -208,6 +318,7 @@ export class SessionManager {
    * permission request. Validates synchronously; the outcome arrives through events.
    */
   resolveCheckpoint(sessionId: string, resolution: CheckpointResolution): void {
+    this.assertOpen();
     const session = this.requireSession(sessionId);
     const { info, pending } = session;
     if (session.closing) throw new SessionStateError('resolve a Checkpoint', 'closing');
@@ -221,6 +332,8 @@ export class SessionManager {
       throw new SessionStateError(`${resolution.decision} a ${kind} Checkpoint`, info.status);
     }
 
+    // Before the Harness gets the answer: what it does next must have a decision on record.
+    this.store.decideCheckpoint(id, DECISIONS[resolution.decision]);
     pending.shift();
     if (kind === 'plan' && resolution.decision === 'approve') info.planMode = false;
     if (resolution.decision === 'revise') {
@@ -239,7 +352,7 @@ export class SessionManager {
     const session = this.requireSession(sessionId);
     const { info, client } = session;
     if (session.closing) throw new SessionStateError('take an Interjection', 'closing');
-    if (info.status === 'initializing' || info.status === 'errored' || !info.acpSessionId) {
+    if (['initializing', 'disconnected', 'errored'].includes(info.status) || !info.acpSessionId) {
       throw new SessionStateError('take an Interjection', info.status);
     }
     if (info.status === 'idle') {
@@ -263,7 +376,7 @@ export class SessionManager {
     // Before the answers below, so that the Harness does not go on when it gets them.
     // onClose reports a lost connection.
     client.cancel(info.acpSessionId).catch(() => {});
-    for (const { decide } of session.pending.splice(0)) decide('cancelled');
+    this.expirePending(session, 'cancelled');
     this.setStatus(session, activeStatus(info));
   }
 
@@ -308,6 +421,7 @@ export class SessionManager {
   /**
    * Stop the Harness, then remove the Session and its worktree.
    * Without `force`, a worktree with work to lose rejects and leaves the Session running.
+   * When the source repository is gone, git cannot do either, and the worktree stays on disk.
    */
   async closeSession(sessionId: string, { force = false }: { force?: boolean } = {}): Promise<void> {
     const session = this.requireSession(sessionId);
@@ -318,7 +432,8 @@ export class SessionManager {
     };
 
     assertClosable();
-    if (!force) {
+    const hasRepo = existsSync(info.repoPath);
+    if (!force && hasRepo) {
       await this.worktreeManager.assertClean(info.worktreePath);
       // Another close request can get here first during the check.
       assertClosable();
@@ -328,12 +443,15 @@ export class SessionManager {
     this.takeNextPrompt(session);
     try {
       await client.close();
-      await this.worktreeManager.removeWorktree({
-        repoPath: info.repoPath,
-        branch: info.branch,
-        worktreePath: info.worktreePath,
-        force,
-      });
+      if (hasRepo) {
+        await this.worktreeManager.removeWorktree({
+          repoPath: info.repoPath,
+          branch: info.branch,
+          worktreePath: info.worktreePath,
+          force,
+        });
+      }
+      if (!this.closed) this.store.deleteSession(sessionId);
     } catch (err) {
       // The worktree is still there, for example because the Harness wrote a file after the check.
       // Keep the Session, now without a Harness, so the user can close it again.
@@ -345,10 +463,12 @@ export class SessionManager {
     this.emit({ type: 'session:closed', sessionId });
   }
 
-  /** Stop all Harness processes on daemon shutdown. Worktrees stay on disk. */
+  /** Stop all Harness processes on daemon shutdown. Worktrees and saved Sessions stay on disk. */
   async closeAll(): Promise<void> {
+    // Stops all writes to the store, also those of turns that end because their Harness stops.
     this.closed = true;
     await Promise.all([...this.sessions.values()].map(({ client }) => client.close()));
+    this.store.close();
   }
 
   private assertOpen(): void {
@@ -359,6 +479,39 @@ export class SessionManager {
     const session = this.sessions.get(sessionId);
     if (!session) throw new SessionNotFoundError(sessionId);
     return session;
+  }
+
+  /**
+   * Write to the store, unless the daemon is shutting down. A failure only reaches the log: these
+   * writes follow events that already happened, and recoverAfterRestart() repairs most of them.
+   */
+  private save(write: () => void): void {
+    if (this.closed) return;
+    try {
+      write();
+    } catch (err) {
+      console.error('Could not save Session state:', err);
+    }
+  }
+
+  /** Forward the events of the Session's current client. */
+  private listen(session: TrackedSession): void {
+    const { client, info } = session;
+    client.onUpdate((text) => this.emit({ type: 'session:chunk', sessionId: info.id, text }));
+    client.onModeChange((modeId) => this.setPlanMode(session, modeId === 'plan'));
+    client.onPermissionRequest((request, signal) => this.handlePermission(session, request, signal));
+  }
+
+  /** Load the ACP session of a Session that resumes, or open a new one if it has no conversation. */
+  private async openAcpSession({ client, info, prompted }: TrackedSession) {
+    if (prompted) {
+      if (!client.supportsLoadSession) throw new Error('Harness cannot load an earlier session');
+      return (await client.loadSession(info.acpSessionId!, info.worktreePath)).modes;
+    }
+    // Claude's adapter saves a session at its first prompt, and cannot load one without.
+    const { sessionId, modes } = await client.newSession(info.worktreePath);
+    info.acpSessionId = sessionId;
+    return modes;
   }
 
   /** Best-effort removal of a worktree that no Session ever used. */
@@ -383,7 +536,8 @@ export class SessionManager {
           await client.prompt(acpSessionId, next.text);
         }
       } catch (err) {
-        if (session.closing) return;
+        // A client reports its end late. By then, the user can have resumed with another one.
+        if (session.closing || session.client !== client) return;
         const error = toError(err);
         if (client.isClosed) {
           this.fail(session, error);
@@ -414,7 +568,7 @@ export class SessionManager {
     signal: AbortSignal,
   ): PermissionDecision | Promise<PermissionDecision> {
     const { info, closing, pending, nextPrompt } = session;
-    if (info.interrupting) return 'cancelled';
+    if (info.interrupting || this.closed) return 'cancelled';
     // With feedback still to deliver, another Plan is already outdated.
     if (closing || (plan !== undefined && nextPrompt)) return 'reject_once';
     if (!canApprove || !['planning', 'running', 'waiting'].includes(info.status)) {
@@ -431,6 +585,7 @@ export class SessionManager {
       plan === undefined
         ? { id, kind: 'permission', title, toolKind, rawInput, locations }
         : { id, kind: 'plan', plan };
+    this.store.insertCheckpoint(info.id, checkpoint);
     return new Promise((decide) => {
       const request = { checkpoint, decide };
       pending.push(request);
@@ -445,7 +600,16 @@ export class SessionManager {
     // A lost connection aborts requests too; fail() then clears all of them.
     if (index === -1 || session.client.isClosed) return;
     session.pending.splice(index, 1);
+    this.save(() => this.store.decideCheckpoint(request.checkpoint.id, 'expired'));
     if (index === 0) this.showNextCheckpoint(session);
+  }
+
+  /** Answer the requests that the user did not decide in time. They are never on record as rejected. */
+  private expirePending({ pending }: TrackedSession, answer: PermissionDecision): void {
+    for (const { checkpoint, decide } of pending.splice(0)) {
+      this.save(() => this.store.decideCheckpoint(checkpoint.id, 'expired'));
+      decide(answer);
+    }
   }
 
   /** Wait at the oldest pending request, or go back to work when none is left. */
@@ -456,9 +620,11 @@ export class SessionManager {
     this.setStatus(session, 'waiting');
   }
 
-  private setPlanMode({ info, closing }: TrackedSession, planMode: boolean): void {
+  private setPlanMode(session: TrackedSession, planMode: boolean): void {
+    const { info, closing } = session;
     if (closing || info.planMode === planMode) return;
     info.planMode = planMode;
+    this.save(() => this.store.updateSession(session));
     this.emit({ type: 'session:status', session: { ...info } });
   }
 
@@ -468,9 +634,10 @@ export class SessionManager {
     if (status !== 'waiting') {
       delete info.checkpoint;
       // Requests are left only when the turn ended or the Harness died before the user decided.
-      for (const { decide } of session.pending.splice(0)) decide('reject_once');
+      this.expirePending(session, 'reject_once');
     }
     info.status = status;
+    this.save(() => this.store.updateSession(session));
     this.emit({ type: 'session:status', session: { ...info } });
   }
 

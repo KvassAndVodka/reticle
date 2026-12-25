@@ -27,6 +27,23 @@ it('kills a Harness that initializes but never answers session/new', async () =>
   expect(() => process.kill(pid, 0)).toThrow('ESRCH');
 });
 
+it('kills a Harness that never answers session/load', async () => {
+  const client = new AcpClient(
+    nodeScript(`setInterval(() => {}, 1000);
+    process.stdin.once('data', (line) => console.log(JSON.stringify({
+      jsonrpc: '2.0', id: JSON.parse(line).id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    })))`),
+    { loadTimeoutMs: 100 },
+  );
+  expect(client.supportsLoadSession).toBe(false);
+  await client.start();
+  expect(client.supportsLoadSession).toBe(true);
+  const pid = client['child']!.pid!;
+  await expect(client.loadSession('old', '/tmp')).rejects.toThrow('did not load the session within 100ms');
+  expect(() => process.kill(pid, 0)).toThrow('ESRCH');
+});
+
 it('rejects a Harness that speaks another protocol version', async () => {
   const client = new AcpClient(
     nodeScript(`process.stdin.once('data', (line) => console.log(JSON.stringify({

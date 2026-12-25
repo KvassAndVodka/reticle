@@ -1,4 +1,12 @@
-export type SessionStatus = 'initializing' | 'planning' | 'running' | 'waiting' | 'idle' | 'errored';
+export type SessionStatus =
+  | 'initializing'
+  | 'planning'
+  | 'running'
+  | 'waiting'
+  | 'idle'
+  /** The daemon restarted. The Session has no Harness until the user resumes it. */
+  | 'disconnected'
+  | 'errored';
 
 export type Checkpoint =
   | { id: string; kind: 'plan'; plan: string }
@@ -12,6 +20,22 @@ export type Checkpoint =
       /** Paths the tool touches. */
       locations?: string[];
     };
+
+/** `expired`: the request went away before the user decided it. */
+export type CheckpointDecision = 'approved' | 'revised' | 'rejected' | 'expired';
+
+/** A past Checkpoint. A `rawInput` above 64 KB is `{ truncated: true, originalBytes }` instead. */
+export type CheckpointHistoryEntry = Checkpoint & {
+  /** Unset while the Checkpoint waits for the user. */
+  decision?: CheckpointDecision;
+  createdAt: string;
+  decidedAt?: string;
+};
+
+export interface SessionHistory {
+  /** Oldest first. */
+  checkpoints: CheckpointHistoryEntry[];
+}
 
 export interface SessionInfo {
   id: string;
@@ -75,6 +99,8 @@ export interface SessionDiff {
 
 export type DaemonEvent =
   | { type: 'session:status'; session: SessionInfo }
+  /** A new Harness takes over. It can replay the output from the start, so drop what is there. */
+  | { type: 'session:reset'; sessionId: string }
   | { type: 'session:chunk'; sessionId: string; text: string }
   | { type: 'session:error'; sessionId: string; message: string }
   | { type: 'session:closed'; sessionId: string };
@@ -95,8 +121,15 @@ export interface DaemonClient {
   interject(sessionId: string, text?: string): Promise<void>;
   /** What the Session changed since it started. */
   getSessionDiff(sessionId: string): Promise<SessionDiff>;
+  /** Start a new Harness for a `disconnected` or `errored` Session. Resolves when it is ready. */
+  resumeSession(sessionId: string): Promise<SessionInfo>;
+  getSessionHistory(sessionId: string): Promise<SessionHistory>;
+  /** Connects again when the connection is lost. The daemon then sends the status of each Session. */
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
+
+const RECONNECT_MIN_MS = 500;
+const RECONNECT_MAX_MS = 10_000;
 
 /** A non-OK response from the daemon. */
 export class DaemonRequestError extends Error {
@@ -172,16 +205,49 @@ export function createBrowserDaemonClient(baseUrl = ''): DaemonClient {
       if (!res.ok) throw await responseError(res, 'Failed to load changes');
       return (await res.json()) as SessionDiff;
     },
+    async resumeSession(sessionId) {
+      const res = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/resume`, {
+        method: 'POST',
+      });
+      if (!res.ok) throw await responseError(res, 'Failed to resume session');
+      const data = (await res.json()) as { session: SessionInfo };
+      return data.session;
+    },
+    async getSessionHistory(sessionId) {
+      const res = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/history`);
+      if (!res.ok) throw await responseError(res, 'Failed to load history');
+      return (await res.json()) as SessionHistory;
+    },
     subscribe(listener) {
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = baseUrl
         ? `${baseUrl.replace(/^http/, 'ws')}/ws`
         : `${wsProto}//${window.location.host}/ws`;
-      const socket = new WebSocket(wsUrl);
-      socket.addEventListener('message', (ev) => {
-        listener(JSON.parse(String(ev.data)) as DaemonEvent);
-      });
-      return () => socket.close();
+      let socket: WebSocket;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let delay = RECONNECT_MIN_MS;
+      let stopped = false;
+      const connect = () => {
+        socket = new WebSocket(wsUrl);
+        socket.addEventListener('open', () => {
+          delay = RECONNECT_MIN_MS;
+        });
+        socket.addEventListener('message', (ev) => {
+          listener(JSON.parse(String(ev.data)) as DaemonEvent);
+        });
+        // Also fires when the connection attempt fails.
+        socket.addEventListener('close', () => {
+          if (stopped) return;
+          timer = setTimeout(connect, delay);
+          delay = Math.min(delay * 2, RECONNECT_MAX_MS);
+        });
+      };
+      connect();
+      return () => {
+        stopped = true;
+        clearTimeout(timer);
+        socket.close();
+      };
     },
   };
 }

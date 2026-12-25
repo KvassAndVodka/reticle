@@ -5,6 +5,7 @@ import { App } from './App';
 import {
   createBrowserDaemonClient,
   type Checkpoint,
+  type CheckpointHistoryEntry,
   type DaemonEvent,
   type DiffFile,
   type SessionDiff,
@@ -61,6 +62,10 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
   let close: (url: string) => Response;
   /** Answers GET /api/sessions/:id/diff. */
   let getDiff: () => Response | Promise<Response>;
+  /** Answers POST /api/sessions/:id/resume. */
+  let resume: () => Response | Promise<Response>;
+  /** Answers GET /api/sessions/:id/history. */
+  let checkpoints: CheckpointHistoryEntry[];
   const fetchStub = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/sessions' && init?.method === 'POST') return create();
     if (url === '/api/sessions') return Response.json({ sessions: existing });
@@ -68,6 +73,8 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     if (url.endsWith('/prompt')) return Response.json({}, { status: promptStatus });
     if (url.endsWith('/checkpoint')) return Response.json({}, { status: checkpointStatus });
     if (url.endsWith('/diff')) return getDiff();
+    if (url.endsWith('/resume')) return resume();
+    if (url.endsWith('/history')) return Response.json({ checkpoints });
     if (url.endsWith('/interject')) return Response.json({}, { status: interjectStatus });
     return Response.json({}, { status: 404 });
   });
@@ -80,6 +87,8 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     create = () => Response.json({ session: one }, { status: 201 });
     close = () => new Response(null, { status: 204 });
     getDiff = () => Response.json({}, { status: 404 });
+    resume = () => Response.json({ session: one });
+    checkpoints = [];
     fetchStub.mockClear();
     vi.stubGlobal('fetch', fetchStub);
     vi.stubGlobal('WebSocket', StubWebSocket);
@@ -456,6 +465,196 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
       expect(promptInput()).toBeDisabled();
       expect(sendButton()).toBeDisabled();
       expect(interruptButton()).toBeNull();
+    });
+  });
+
+  describe('after a daemon restart', () => {
+    const lost = (session: SessionInfo): SessionInfo => ({ ...session, status: 'disconnected' });
+    const resumed = () =>
+      fetchStub.mock.calls.filter(([url]) => url.endsWith('/resume')).map(([url]) => url.split('/')[3]);
+    const resumeButton = () => screen.queryByRole('button', { name: 'Resume' });
+    const wait = (ms: number) => act(() => new Promise((done) => setTimeout(done, ms)));
+
+    it('resumes the focused Session after a moment, and replaces its output with the replay', async () => {
+      const user = await renderWith(one);
+      await user.click(promptInput());
+      emit({ type: 'session:chunk', sessionId: 'sess-1', text: 'old output' });
+      emit({ type: 'session:error', sessionId: 'sess-1', message: 'old error' });
+
+      emitStatus('disconnected');
+      expect(status()).toHaveTextContent('Disconnected');
+      expect(row(one)).toHaveTextContent('Disconnected');
+      expect(promptInput()).toBeDisabled();
+      // The old output stays until the Harness replays it.
+      expect(output()).toHaveTextContent('old output');
+      expect(resumed()).toEqual([]);
+      await waitFor(() => expect(resumed()).toEqual(['sess-1']));
+      expect(resumeButton()).toBeNull();
+
+      emitStatus('initializing');
+      emit({ type: 'session:reset', sessionId: 'sess-1' });
+      expect(output()).toBeEmptyDOMElement();
+      expect(screen.queryByRole('alert')).toBeNull();
+      emit({ type: 'session:chunk', sessionId: 'sess-1', text: 'replayed' });
+      emitStatus('idle');
+      expect(output().textContent).toBe('replayed');
+      expect(promptInput()).toBeEnabled();
+      await wait(350);
+      expect(resumed()).toHaveLength(1);
+    });
+
+    it('clears only the Session that resumes', async () => {
+      await renderWith(one, two);
+      emit({ type: 'session:chunk', sessionId: 'sess-2', text: 'mine' });
+      emit({ type: 'session:reset', sessionId: 'sess-1' });
+      expect(output()).toHaveTextContent('mine');
+    });
+
+    it('does not resume Sessions that the user only passes with Alt+Arrow', async () => {
+      const user = await renderWith(lost(one), lost(two), three);
+      await user.keyboard('{Alt>}{ArrowDown}{ArrowDown}{/Alt}');
+      expect(focusedName()).toBe('Task 2');
+      await waitFor(() => expect(resumed()).toEqual(['sess-2']));
+      await user.keyboard('{Alt>}{ArrowUp}{ArrowUp}{/Alt}');
+      expect(focusedName()).toBe('Task 3');
+      await wait(350);
+      expect(resumed()).toEqual(['sess-2']);
+    });
+
+    it('resumes an errored Session only when asked, and shows why it failed', async () => {
+      resume = () => Response.json({ error: 'Worktree is missing: /tmp/x' }, { status: 502 });
+      const user = await renderWith({ ...one, status: 'errored' });
+      await wait(350);
+      expect(resumed()).toEqual([]);
+
+      await user.click(resumeButton()!);
+      expect(resumed()).toEqual(['sess-1']);
+      expect(await screen.findByRole('alert')).toHaveTextContent('Worktree is missing: /tmp/x');
+      expect(resumeButton()).toBeInTheDocument();
+
+      emitStatus('initializing');
+      expect(resumeButton()).toBeNull();
+      emitStatus('idle');
+      expect(resumeButton()).toBeNull();
+      expect(promptInput()).toHaveFocus();
+    });
+
+    it('offers to try again when the request did not reach the daemon', async () => {
+      resume = () => Promise.reject(new TypeError('Failed to fetch'));
+      const user = await renderWith(lost(one));
+      expect(await screen.findByRole('alert')).toHaveTextContent('Failed to fetch');
+      await user.click(resumeButton()!);
+      expect(resumed()).toHaveLength(2);
+    });
+
+    it('connects again with growing delays, and then shows live updates', async () => {
+      const { unmount } = render(<App client={createBrowserDaemonClient()} />);
+      emitStatus('running');
+      const drop = () => {
+        const socket = StubWebSocket.latest;
+        act(() => void socket.dispatchEvent(new Event('close')));
+        return socket;
+      };
+      const first = drop();
+      await wait(400);
+      expect(StubWebSocket.latest).toBe(first);
+      await waitFor(() => expect(StubWebSocket.latest).not.toBe(first));
+
+      // The second attempt fails too, so the next one waits longer.
+      const second = drop();
+      await wait(700);
+      expect(StubWebSocket.latest).toBe(second);
+      await waitFor(() => expect(StubWebSocket.latest).not.toBe(second));
+
+      act(() => void StubWebSocket.latest.dispatchEvent(new Event('open')));
+      emitStatus('idle');
+      emit({ type: 'session:chunk', sessionId: 'sess-1', text: 'live again' });
+      expect(status()).toHaveTextContent('Idle');
+      expect(output()).toHaveTextContent('live again');
+
+      unmount();
+      const last = drop();
+      await wait(700);
+      expect(StubWebSocket.latest).toBe(last);
+    });
+  });
+
+  describe('History', () => {
+    const history = () => screen.getByRole('region', { name: 'History' });
+    const entries = () => within(history()).queryAllByRole('listitem');
+    const loads = () => fetchStub.mock.calls.filter(([url]) => url.endsWith('/history')).length;
+    const createdAt = '2026-12-26T10:00:00.000Z';
+    const decidedAt = '2026-12-26T10:05:00.000Z';
+
+    async function openHistory(...sessions: SessionInfo[]) {
+      const user = await renderWith(...sessions);
+      await user.click(screen.getByRole('tab', { name: 'History' }));
+      return user;
+    }
+
+    it('lists Plans and permission requests with times and decisions', async () => {
+      const plan = '# Add login\n\n```mermaid\nflowchart LR\n  A[Plan] --> B[Write]\n```';
+      checkpoints = [
+        { id: 'a', kind: 'plan', plan, decision: 'revised', createdAt, decidedAt },
+        {
+          id: 'b',
+          kind: 'permission',
+          title: 'rm \u202ebuild',
+          toolKind: 'execute',
+          locations: ['/repo/\u200bbuild'],
+          rawInput: { command: '<b>rm</b> \u0007' },
+          decision: 'approved',
+          createdAt,
+          decidedAt,
+        },
+        { id: 'c', kind: 'permission', title: 'late', decision: 'expired', createdAt, decidedAt },
+        { id: 'd', kind: 'permission', title: 'no', decision: 'rejected', createdAt, decidedAt },
+        { id: 'e', kind: 'permission', title: 'now', createdAt },
+      ];
+      const user = await openHistory(one);
+      await waitFor(() => expect(entries()).toHaveLength(5));
+      expect(screen.queryByTestId('session-output')).toBeNull();
+      const [first, second, third, fourth, fifth] = entries();
+      expect(first).toHaveTextContent('Changes requested');
+      expect([...first.querySelectorAll('time')].map((el) => el.dateTime)).toEqual([createdAt, decidedAt]);
+      expect(second).toHaveTextContent('Approved');
+      expect(third).toHaveTextContent('Expired');
+      expect(fourth).toHaveTextContent('Rejected');
+      expect(fifth).toHaveTextContent('Waiting for you');
+
+      expect(within(history()).queryByRole('region')).toBeNull();
+      await user.click(within(first).getByRole('button', { name: 'Show Plan' }));
+      const planView = within(first).getByRole('region', { name: 'Plan' });
+      expect(within(planView).getByRole('heading', { name: 'Add login' })).toBeInTheDocument();
+      expect(planView.querySelector('svg.pele-flowchart')).toHaveTextContent('Write');
+      await user.click(within(first).getByRole('button', { name: 'Hide Plan' }));
+      expect(within(first).queryByRole('region')).toBeNull();
+
+      await user.click(within(second).getByRole('button', { name: 'Show rm \\u{202e}build' }));
+      const request = within(second).getByRole('region', { name: 'Permission request' });
+      expect(request).toHaveTextContent('/repo/\\u{200b}build');
+      expect(request.querySelector('pre')!.textContent).toBe('<b>rm</b> \\u{7}');
+      expect(second.textContent).not.toMatch(/[\u200b\u202e\u0007]/);
+    });
+
+    it('loads again when a Checkpoint arrives or is decided, and follows the focus', async () => {
+      const user = await openHistory(one, two);
+      expect(await within(history()).findByText(/No Plans or permission requests yet/)).toBeInTheDocument();
+      expect(loads()).toBe(1);
+
+      checkpoints = [{ id: 'a', kind: 'permission', title: 'Run it', createdAt }];
+      const checkpoint: Checkpoint = { id: 'a', kind: 'permission', title: 'Run it' };
+      emit({ type: 'session:status', session: { ...two, status: 'waiting', checkpoint } });
+      await waitFor(() => expect(entries()).toHaveLength(1));
+      // The request itself stays on screen: Alt+A approves it.
+      expect(screen.getByRole('region', { name: 'Permission request' })).toBeInTheDocument();
+      emit({ type: 'session:chunk', sessionId: 'sess-2', text: 'x' });
+      expect(loads()).toBe(2);
+      emitStatus('running', two);
+      await waitFor(() => expect(loads()).toBe(3));
+
+      await user.keyboard('{Alt>}{ArrowUp}{/Alt}');
+      await waitFor(() => expect(fetchStub).toHaveBeenLastCalledWith('/api/sessions/sess-1/history'));
     });
   });
 

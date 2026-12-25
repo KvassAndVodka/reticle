@@ -2,6 +2,9 @@
   "name": "reticle",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "workspaces": [
     "packages/daemon",
     "packages/web"

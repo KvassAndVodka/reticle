@@ -6,13 +6,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { createDaemonServer, type DaemonServerOptions } from '../src/server.ts';
 import { SessionManager } from '../src/session-state.ts';
-import type { DaemonEvent, SessionDiff, SessionInfo } from '../src/types.ts';
+import { SessionStore } from '../src/store.ts';
+import type { CheckpointHistoryEntry, DaemonEvent, SessionDiff, SessionInfo } from '../src/types.ts';
 import { DirtyWorktreeError, WorktreeManager } from '../src/worktree-manager.ts';
 import { createTempDir, createTempRepo, createUnbornRepo, git } from './git-repo.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fakeHarnessPath = path.join(__dirname, 'fixtures', 'fake-acp-harness.mjs');
 const defaultHarness = { name: 'fake', spawn: { command: 'node', args: [fakeHarnessPath] } };
+const createStore = () => new SessionStore(path.join(createTempDir(), 'reticle.db'));
 
 describe('Reticle daemon HTTP + WebSocket seam', () => {
   const runningDaemons: Array<ReturnType<typeof createDaemonServer>> = [];
@@ -30,10 +32,14 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     const repo = createTempRepo();
     const worktreeRoot = createTempDir();
     const worktreeManager = new WorktreeManager(worktreeRoot);
-    const sessionManager = new SessionManager(worktreeManager, { cancelTimeoutMs });
+    const store = createStore();
+    const sessionManager = new SessionManager(worktreeManager, store, { cancelTimeoutMs });
     const daemon = createDaemonServer({
       sessionManager,
-      defaultHarness,
+      defaultHarness: {
+        name: 'fake',
+        spawn: { ...defaultHarness.spawn, env: { FAKE_HARNESS_DIR: createTempDir() } },
+      },
       defaultRepoPath: repo,
       ...overrides,
     });
@@ -47,6 +53,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
       worktreeRoot,
       worktreeManager,
       sessionManager,
+      store,
     };
   }
 
@@ -133,7 +140,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
       expect(() =>
         createDaemonServer({
           host: '0.0.0.0',
-          sessionManager: new SessionManager(new WorktreeManager('/unused')),
+          sessionManager: new SessionManager(new WorktreeManager('/unused'), createStore()),
           defaultHarness,
           defaultRepoPath: '/unused',
         }),
@@ -935,7 +942,171 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     });
   });
 
+  // index.test.ts restarts the whole daemon.
+  describe('resume', () => {
+    const resume = (baseUrl: string, sessionId: string) =>
+      postJson(`${baseUrl}/api/sessions/${sessionId}/resume`, {});
+
+    /** Send a prompt that ends the Harness. */
+    async function crash(baseUrl: string, sessionId: string) {
+      await postJson(`${baseUrl}/api/sessions/${sessionId}/prompt`, { text: 'crash' });
+      await vi.waitFor(async () => expect((await listSessions(baseUrl))[0].status).toBe('errored'));
+    }
+
+    it('brings back a crashed Session with its conversation', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const session = await createSession(baseUrl);
+      await runPrompt(baseUrl, session.id, 'hello');
+      await crash(baseUrl, session.id);
+
+      const { events } = await openWs(wsUrl);
+      const res = await resume(baseUrl, session.id);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ session });
+      await vi.waitFor(() => expect(statusesOf(events)).toEqual(['errored', 'initializing', 'idle']));
+      expect(events[2]).toEqual({ type: 'session:reset', sessionId: session.id });
+      expect(outputOf(events)).toBe('Echo: hello');
+      await runPrompt(baseUrl, session.id, 'again');
+      expect(outputOf(events)).toBe('Echo: helloEcho: again');
+    });
+
+    it('starts one Harness, however often the user asks', async () => {
+      const { baseUrl, sessionManager } = await startDaemon();
+      const session = await createSession(baseUrl);
+      const { client: original } = sessionManager['sessions'].get(session.id)!;
+      expect(await (await resume(baseUrl, session.id)).json()).toEqual({ session });
+      expect(sessionManager['sessions'].get(session.id)!.client).toBe(original);
+
+      await crash(baseUrl, session.id);
+      const resets: DaemonEvent[] = [];
+      sessionManager.onEvent((event) => event.type === 'session:reset' && resets.push(event));
+      const results = await Promise.all([resume(baseUrl, session.id), resume(baseUrl, session.id)]);
+      expect(results.map((res) => res.status)).toEqual([200, 200]);
+      await vi.waitFor(async () => expect((await listSessions(baseUrl))[0].status).toBe('idle'));
+      expect(resets).toHaveLength(1);
+    });
+
+    it('is not disturbed by the late end of the Harness it replaces', async () => {
+      const { baseUrl, sessionManager } = await startDaemon({ cancelTimeoutMs: 50 });
+      const session = await createSession(baseUrl);
+      const events: DaemonEvent[] = [];
+      // At once, while the old Harness is still stopping.
+      const resumed = new Promise<SessionInfo>((resolve) => {
+        sessionManager.onEvent((event) => {
+          events.push(event);
+          if (event.type === 'session:error') resolve(sessionManager.resumeSession(session.id));
+        });
+      });
+      await postJson(`${baseUrl}/api/sessions/${session.id}/prompt`, { text: 'uncancellable' });
+      await postJson(`${baseUrl}/api/sessions/${session.id}/interject`, {});
+
+      expect((await resumed).status).toBe('idle');
+      // Longer than AcpClient waits before it reports a lost Harness.
+      await new Promise((done) => setTimeout(done, 300));
+      expect((await listSessions(baseUrl))[0].status).toBe('idle');
+      expect(errorsOf(events)).toEqual(['Harness did not stop within 50ms']);
+    });
+
+    it('returns 404 for an unknown Session, and 409 while one is initializing or closing', async () => {
+      const { baseUrl, sessionManager } = await startDaemon();
+      expect((await resume(baseUrl, 'missing')).status).toBe(404);
+      expect((await fetch(`${baseUrl}/api/sessions/missing/history`)).status).toBe(404);
+      const duringStartup = new Promise<Response>((resolve) => {
+        sessionManager.onEvent((event) => {
+          if (event.type === 'session:status' && event.session.status === 'initializing') {
+            resolve(resume(baseUrl, event.session.id));
+          }
+        });
+      });
+      const session = await createSession(baseUrl);
+      expect((await duringStartup).status).toBe(409);
+
+      const closing = sessionManager.closeSession(session.id, { force: true });
+      await expect(sessionManager.resumeSession(session.id)).rejects.toThrow('while closing');
+      await closing;
+    });
+  });
+
+  describe('Checkpoint history', () => {
+    const historyOf = async (baseUrl: string, sessionId: string) => {
+      const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/history`);
+      return ((await res.json()) as { checkpoints: CheckpointHistoryEntry[] }).checkpoints;
+    };
+    const decisionsOf = async (baseUrl: string, sessionId: string) =>
+      (await historyOf(baseUrl, sessionId)).map(({ decision }) => decision);
+
+    it('records what the user decided, and nothing as rejected that the user did not reject', async () => {
+      const { baseUrl, sessionManager } = await startDaemon();
+      const { id } = await createSession(baseUrl);
+      const decide = async (prompt: string, decision: string) => {
+        const checkpoint = await runToCheckpoint(baseUrl, id, prompt);
+        await resolve(baseUrl, id, { checkpointId: checkpoint.id, decision });
+        await vi.waitFor(async () => expect((await listSessions(baseUrl))[0].status).toBe('idle'));
+        return checkpoint;
+      };
+      expect(await historyOf(baseUrl, id)).toEqual([]);
+      const rejected = await decide('permission', 'reject');
+      await decide('plan', 'approve');
+
+      await runToCheckpoint(baseUrl, id, 'permission');
+      expect(await decisionsOf(baseUrl, id)).toEqual(['rejected', 'approved', undefined]);
+      await postJson(`${baseUrl}/api/sessions/${id}/interject`, {});
+      await vi.waitFor(async () => expect((await listSessions(baseUrl))[0].status).toBe('idle'));
+
+      await runToCheckpoint(baseUrl, id, 'permission');
+      sessionManager['sessions'].get(id)!.client['child']!.kill('SIGKILL');
+      await vi.waitFor(async () => expect((await listSessions(baseUrl))[0].status).toBe('errored'));
+
+      expect(await decisionsOf(baseUrl, id)).toEqual(['rejected', 'approved', 'expired', 'expired']);
+      expect((await historyOf(baseUrl, id))[0]).toEqual({
+        ...rejected,
+        decision: 'rejected',
+        createdAt: expect.any(String),
+        decidedAt: expect.any(String),
+      });
+    });
+
+    it('expires a request that the Harness withdraws', async () => {
+      const { baseUrl } = await startDaemon();
+      const { id } = await createSession(baseUrl);
+      const first = await runToCheckpoint(baseUrl, id, 'withdraw-permission');
+      await waitForCheckpoint(baseUrl, id, first.id);
+      expect(await decisionsOf(baseUrl, id)).toEqual(['expired', undefined]);
+    });
+
+    it('gives the Harness no answer that it could not record', async () => {
+      const { baseUrl, store, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const { id } = await createSession(baseUrl);
+      const checkpoint = await runToCheckpoint(baseUrl, id, 'permission');
+      vi.spyOn(store, 'decideCheckpoint').mockImplementationOnce(() => {
+        throw new Error('disk full');
+      });
+      const approval = { checkpointId: checkpoint.id, decision: 'approve' };
+      expect((await resolve(baseUrl, id, approval)).status).toBe(500);
+      expect((await listSessions(baseUrl))[0].checkpoint).toEqual(checkpoint);
+      expect((await resolve(baseUrl, id, approval)).status).toBe(202);
+      await waitForIdle(events);
+      expect(outputOf(events)).toBe('Permission: once');
+    });
+  });
+
   describe('daemon shutdown', () => {
+    it('writes nothing more when a turn ends because of it', async () => {
+      const { baseUrl, sessionManager, store } = await startDaemon();
+      const session = await createSession(baseUrl);
+      await runToCheckpoint(baseUrl, session.id, 'permission');
+      const writes = [vi.spyOn(store, 'updateSession'), vi.spyOn(store, 'decideCheckpoint')];
+      const log = vi.spyOn(console, 'error');
+
+      await sessionManager.closeAll();
+      // Longer than AcpClient waits before it reports a lost Harness.
+      await new Promise((done) => setTimeout(done, 300));
+      for (const write of writes) expect(write).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalled();
+      log.mockRestore();
+    });
+
     it('stops the Harness and keeps the worktree', async () => {
       const { baseUrl, sessionManager } = await startDaemon();
       const session = await createSession(baseUrl);

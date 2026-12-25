@@ -9,7 +9,7 @@ import {
   type CheckpointResolution,
   type SessionManager,
 } from './session-state.ts';
-import type { HarnessSpawnConfig } from './types.ts';
+import type { DaemonEvent, HarnessSpawnConfig, SessionHistory } from './types.ts';
 import { DirtyWorktreeError, InvalidRepositoryError } from './worktree-manager.ts';
 
 export interface DaemonServerOptions {
@@ -137,6 +137,10 @@ export function createDaemonServer(options: DaemonServerOptions) {
     socket.on('close', () => clients.delete(socket));
     // An invalid frame emits 'error', which crashes the process if unhandled. 'close' follows.
     socket.on('error', () => {});
+    // A client that reconnects has missed events.
+    for (const session of options.sessionManager.listSessions()) {
+      socket.send(JSON.stringify({ type: 'session:status', session } satisfies DaemonEvent));
+    }
   });
 
   const unsubscribe = options.sessionManager.onEvent((event) => {
@@ -205,6 +209,19 @@ export function createDaemonServer(options: DaemonServerOptions) {
       const diffMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/diff$/);
       if (method === 'GET' && diffMatch) {
         sendJson(res, 200, await options.sessionManager.getSessionDiff(diffMatch[1]));
+        return;
+      }
+
+      const historyMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history$/);
+      if (method === 'GET' && historyMatch) {
+        const checkpoints = options.sessionManager.getHistory(historyMatch[1]);
+        sendJson(res, 200, { checkpoints } satisfies SessionHistory);
+        return;
+      }
+
+      const resumeMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/resume$/);
+      if (method === 'POST' && resumeMatch) {
+        sendJson(res, 200, { session: await options.sessionManager.resumeSession(resumeMatch[1]) });
         return;
       }
 

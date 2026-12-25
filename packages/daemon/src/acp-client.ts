@@ -8,6 +8,7 @@ import {
   ndJsonStream,
   PROTOCOL_VERSION,
   type ClientConnection,
+  type LoadSessionResponse,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionModeState,
@@ -42,6 +43,8 @@ export type PermissionHandler = (
 
 export interface AcpClientOptions {
   startupTimeoutMs?: number;
+  /** For `session/load`, which replays the whole conversation. */
+  loadTimeoutMs?: number;
 }
 
 const STDERR_TAIL_CHARS = 2048;
@@ -73,6 +76,7 @@ function describePermission(request: RequestPermissionRequest): PermissionReques
 export class AcpClient {
   private readonly config: HarnessSpawnConfig;
   private readonly startupTimeoutMs: number;
+  private readonly loadTimeoutMs: number;
   private readonly updateListeners = new Set<AcpUpdateListener>();
   private readonly closeListeners = new Set<AcpCloseListener>();
   private readonly modeListeners = new Set<AcpModeListener>();
@@ -85,10 +89,19 @@ export class AcpClient {
   private disconnected?: Promise<Error>;
   private closing?: Promise<void>;
   private stderrTail = '';
+  private canLoadSession = false;
+  /** While `session/load` is in flight, mode updates are history, not the current mode. */
+  private isLoading = false;
 
   constructor(config: HarnessSpawnConfig, options: AcpClientOptions = {}) {
     this.config = config;
     this.startupTimeoutMs = options.startupTimeoutMs ?? 10_000;
+    this.loadTimeoutMs = options.loadTimeoutMs ?? 60_000;
+  }
+
+  /** Whether the Harness offers `session/load`. False until `start()` resolves. */
+  get supportsLoadSession(): boolean {
+    return this.canLoadSession;
   }
 
   get isClosed(): boolean {
@@ -99,7 +112,7 @@ export class AcpClient {
   async start(): Promise<void> {
     const connection = this.connect();
     try {
-      const { protocolVersion } = await this.withStartupTimeout(
+      const { protocolVersion, agentCapabilities } = await this.withTimeout(
         connection.agent.request(methods.agent.initialize, {
           protocolVersion: PROTOCOL_VERSION,
           clientCapabilities: {},
@@ -112,6 +125,7 @@ export class AcpClient {
           `Harness speaks ACP protocol version ${protocolVersion}, expected ${PROTOCOL_VERSION}`,
         );
       }
+      this.canLoadSession = agentCapabilities?.loadSession ?? false;
     } catch (err) {
       await this.close();
       throw err;
@@ -125,7 +139,7 @@ export class AcpClient {
   async newSession(cwd: string): Promise<{ sessionId: string; modes?: SessionModeState }> {
     const connection = this.requireConnection();
     try {
-      const { sessionId, modes } = await this.withStartupTimeout(
+      const { sessionId, modes } = await this.withTimeout(
         connection.agent.request(methods.agent.session.new, { cwd, mcpServers: [] }),
         'create a session',
       );
@@ -136,9 +150,36 @@ export class AcpClient {
     }
   }
 
+  /**
+   * Call ACP `session/load` to continue an earlier session. The Harness first streams its whole
+   * conversation again. Leaves no process behind on failure.
+   */
+  async loadSession(acpSessionId: string, cwd: string): Promise<{ modes?: SessionModeState }> {
+    const connection = this.requireConnection();
+    this.isLoading = true;
+    try {
+      // The SDK also lets a Harness answer without a result.
+      const response: LoadSessionResponse | null = await this.withTimeout(
+        connection.agent.request(methods.agent.session.load, {
+          sessionId: acpSessionId,
+          cwd,
+          mcpServers: [],
+        }),
+        'load the session',
+        this.loadTimeoutMs,
+      );
+      return { modes: response?.modes ?? undefined };
+    } catch (err) {
+      await this.close();
+      throw err;
+    } finally {
+      this.isLoading = false;
+    }
+  }
+
   /** Switch the session mode. ACP may replace modes with config options; keep that change in here. */
   async setMode(acpSessionId: string, modeId: string): Promise<void> {
-    await this.withStartupTimeout(
+    await this.withTimeout(
       this.requireConnection().agent.request(methods.agent.session.setMode, {
         sessionId: acpSessionId,
         modeId,
@@ -228,7 +269,9 @@ export class AcpClient {
 
     const connection = client({ name: 'reticle' })
       .onNotification(methods.client.session.update, ({ params: { update } }) => {
-        if (update.sessionUpdate === 'current_mode_update') this.notifyMode(update.currentModeId);
+        if (update.sessionUpdate === 'current_mode_update' && !this.isLoading) {
+          this.notifyMode(update.currentModeId);
+        }
         if (update.sessionUpdate !== 'agent_message_chunk' || update.content.type !== 'text') return;
         for (const listener of this.updateListeners) listener(update.content.text);
       })
@@ -295,13 +338,17 @@ export class AcpClient {
     return error;
   }
 
-  /** `withDiagnostics`, but reject if the Harness does not answer within `startupTimeoutMs`. */
-  private async withStartupTimeout<T>(request: Promise<T>, action: string): Promise<T> {
+  /** `withDiagnostics`, but reject if the Harness does not answer in time. */
+  private async withTimeout<T>(
+    request: Promise<T>,
+    action: string,
+    timeoutMs = this.startupTimeoutMs,
+  ): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(
-        () => reject(new Error(`Harness did not ${action} within ${this.startupTimeoutMs}ms`)),
-        this.startupTimeoutMs,
+        () => reject(new Error(`Harness did not ${action} within ${timeoutMs}ms`)),
+        timeoutMs,
       );
     });
     try {

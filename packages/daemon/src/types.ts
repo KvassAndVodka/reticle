@@ -1,4 +1,12 @@
-export type SessionStatus = 'initializing' | 'planning' | 'running' | 'waiting' | 'idle' | 'errored';
+export type SessionStatus =
+  | 'initializing'
+  | 'planning'
+  | 'running'
+  | 'waiting'
+  | 'idle'
+  /** The daemon restarted. The Session has no Harness until the user resumes it. */
+  | 'disconnected'
+  | 'errored';
 
 export type Checkpoint =
   | { id: string; kind: 'plan'; plan: string }
@@ -12,6 +20,22 @@ export type Checkpoint =
       /** Paths the tool touches. */
       locations?: string[];
     };
+
+/** `expired`: the request went away before the user decided it. */
+export type CheckpointDecision = 'approved' | 'revised' | 'rejected' | 'expired';
+
+/** A past Checkpoint. A `rawInput` above 64 KB is `{ truncated: true, originalBytes }` instead. */
+export type CheckpointHistoryEntry = Checkpoint & {
+  /** Unset while the Checkpoint waits for the user. */
+  decision?: CheckpointDecision;
+  createdAt: string;
+  decidedAt?: string;
+};
+
+export interface SessionHistory {
+  /** Oldest first. */
+  checkpoints: CheckpointHistoryEntry[];
+}
 
 export interface SessionInfo {
   id: string;
@@ -76,6 +100,8 @@ export interface SessionDiff {
 
 export type DaemonEvent =
   | { type: 'session:status'; session: SessionInfo }
+  /** A new Harness takes over. It can replay the output from the start, so drop what is there. */
+  | { type: 'session:reset'; sessionId: string }
   | { type: 'session:chunk'; sessionId: string; text: string }
   | { type: 'session:error'; sessionId: string; message: string }
   | { type: 'session:closed'; sessionId: string };

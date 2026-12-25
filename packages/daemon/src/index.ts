@@ -2,11 +2,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { createDaemonServer } from './server.ts';
 import { SessionManager } from './session-state.ts';
+import { SessionStore } from './store.ts';
 import { WorktreeManager } from './worktree-manager.ts';
 
 const host = process.env.RETICLE_HOST ?? '127.0.0.1';
 const port = Number(process.env.RETICLE_PORT ?? '4321');
 const authToken = process.env.RETICLE_TOKEN;
+const dataDir = path.join(os.homedir(), '.reticle');
+const defaultHarness = { name: 'claude-code', spawn: { command: 'claude-agent-acp' } };
 
 const daemon = createDaemonServer({
   host,
@@ -15,12 +18,11 @@ const daemon = createDaemonServer({
   // npm runs workspace scripts inside the package; INIT_CWD is where the user ran npm.
   defaultRepoPath: process.env.INIT_CWD ?? process.cwd(),
   sessionManager: new SessionManager(
-    new WorktreeManager(path.join(os.homedir(), '.reticle', 'worktrees')),
+    new WorktreeManager(path.join(dataDir, 'worktrees')),
+    new SessionStore(path.join(dataDir, 'reticle.db')),
+    { harnesses: { [defaultHarness.name]: defaultHarness.spawn } },
   ),
-  defaultHarness: {
-    name: 'claude-code',
-    spawn: { command: 'claude-agent-acp' },
-  },
+  defaultHarness,
 });
 
 const addr = await daemon.start();
@@ -41,3 +43,5 @@ async function shutdown(): Promise<void> {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+// The terminal closed.
+process.on('SIGHUP', shutdown);

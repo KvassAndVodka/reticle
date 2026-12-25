@@ -8,6 +8,7 @@ import {
   type SessionStatus,
 } from './daemon-client';
 import { DiffView, type Attachment } from './DiffView';
+import { HistoryView } from './HistoryView';
 import { PermissionView } from './PermissionView';
 import { PlanView } from './PlanView';
 import { visible } from './visible';
@@ -22,6 +23,7 @@ const STATUS_LABELS: Record<SessionStatus, string> = {
   running: 'Running',
   waiting: 'Waiting at Checkpoint',
   idle: 'Idle',
+  disconnected: 'Disconnected',
   errored: 'Errored',
 };
 
@@ -30,6 +32,9 @@ const statusLabel = ({ status, interrupting }: SessionInfo) =>
 
 /** Longer than a double press, so that it cannot approve a queued request unread. */
 const APPROVE_GUARD_MS = 500;
+
+/** Long enough to pass a Session with Alt+Arrow without starting its Harness. */
+const RESUME_DELAY_MS = 300;
 
 interface SessionView {
   info: SessionInfo;
@@ -131,6 +136,9 @@ function reducer(state: State, action: Action): State {
     case 'session:chunk':
       return patch(state, action.sessionId, ({ output }) => ({ output: output + action.text }));
 
+    case 'session:reset':
+      return patch(state, action.sessionId, () => ({ output: '', error: null }));
+
     case 'session:error':
       return patch(state, action.sessionId, () => ({ error: action.message }));
 
@@ -228,7 +236,7 @@ function composeMessage(draft: string, attachments: Attachment[]): string {
 export function App({ client }: AppProps) {
   const [state, dispatch] = useReducer(reducer, initialState);
   /** Only the user changes this. It stays the same when the focus moves to another Session. */
-  const [tab, setTab] = useState<'Output' | 'Changes'>('Output');
+  const [tab, setTab] = useState<'Output' | 'Changes' | 'History'>('Output');
   const [newName, setNewName] = useState('');
   const [skipPlan, setSkipPlan] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -236,6 +244,7 @@ export function App({ client }: AppProps) {
   const [appError, setAppError] = useState<string | null>(null);
   const promptRef = useRef<HTMLInputElement>(null);
   const newNameRef = useRef<HTMLInputElement>(null);
+  const lastResumedId = useRef<string>(null);
 
   const { sessions, focusedId, closedIds, userSwitches } = state;
   const focused = sessions.find(({ info }) => info.id === focusedId);
@@ -256,6 +265,35 @@ export function App({ client }: AppProps) {
     (checkpoint?.kind !== 'plan' || undecided);
   // At a Plan, the prompt box takes feedback on the Plan instead.
   const canAttach = canType && checkpoint?.kind !== 'plan';
+  const isDisconnected = focused?.info.status === 'disconnected';
+  // A Session stays disconnected when the request to resume it did not reach the daemon.
+  const canResume = focused?.info.status === 'errored' || (isDisconnected && focused.error !== null);
+
+  const resume = useCallback(
+    async (sessionId: string) => {
+      lastResumedId.current = sessionId;
+      dispatch({ type: 'promptSending', sessionId });
+      try {
+        await client.resumeSession(sessionId);
+      } catch (err) {
+        dispatch({ type: 'session:error', sessionId, message: errorText(err, 'Failed to resume Session') });
+      }
+    },
+    [client],
+  );
+
+  useEffect(() => {
+    if (focusedId === null || !isDisconnected) return;
+    const timer = setTimeout(() => void resume(focusedId), RESUME_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [focusedId, isDisconnected, resume]);
+
+  useEffect(() => {
+    // The prompt box was disabled during the resume, and a disabled input drops the keyboard focus.
+    if (canType && lastResumedId.current === focusedId && document.activeElement === document.body) {
+      promptRef.current?.focus();
+    }
+  }, [canType, focusedId]);
 
   const handleAttach = useCallback(
     (attachment: Attachment) => {
@@ -508,9 +546,14 @@ export function App({ client }: AppProps) {
               <span data-testid="session-status" className={`status status-${focused.info.status}`}>
                 {statusLabel(focused.info)}
               </span>
+              {canResume && (
+                <button type="button" onClick={() => void resume(focused.info.id)}>
+                  Resume
+                </button>
+              )}
             </header>
             <div className="tabs" role="tablist" aria-label="Session view">
-              {(['Output', 'Changes'] as const).map((name) => (
+              {(['Output', 'Changes', 'History'] as const).map((name) => (
                 <button
                   key={name}
                   type="button"
@@ -528,6 +571,14 @@ export function App({ client }: AppProps) {
               <pre data-testid="session-output" className="output">
                 {focused.output}
               </pre>
+            ) : tab === 'History' ? (
+              <HistoryView
+                key={focused.info.id}
+                client={client}
+                sessionId={focused.info.id}
+                // Every new Checkpoint and every decision changes one of these.
+                version={`${focused.info.status} ${checkpointId}`}
+              />
             ) : (
               <DiffView
                 key={focused.info.id}
