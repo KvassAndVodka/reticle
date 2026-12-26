@@ -7,6 +7,7 @@ import {
   type PermissionDecision,
   type PermissionRequest,
 } from './acp-client.ts';
+import type { HarnessRegistry } from './harnesses.ts';
 import type { SessionStore } from './store.ts';
 import type {
   Checkpoint,
@@ -23,12 +24,12 @@ import type { Worktree, WorktreeManager } from './worktree-manager.ts';
 export type DaemonEventListener = (event: DaemonEvent) => void;
 
 export interface CreateSessionInput {
+  /** Id of a Harness in the registry. */
   harness: string;
   repoPath: string;
   name?: string;
   /** Start in the Harness's default mode instead of plan mode. */
   skipPlan?: boolean;
-  spawn: HarnessSpawnConfig;
 }
 
 export type CheckpointResolution = { checkpointId: string } & (
@@ -61,8 +62,8 @@ export class HarnessStartError extends Error {
 export interface SessionManagerOptions {
   /** How long a Harness can take to end an interrupted turn before it is killed. */
   cancelTimeoutMs?: number;
-  /** How to start each Harness, by name. The store never holds this, because it can hold secrets. */
-  harnesses?: Record<string, HarnessSpawnConfig>;
+  /** How to start each Harness. The store never holds this, because it can hold secrets. */
+  harnesses?: HarnessRegistry;
   /** The MCP servers that all Harnesses share. Called for every ACP session that opens or loads. */
   loadMcpServers?: () => { servers: McpServer[]; warnings: string[] };
 }
@@ -88,8 +89,6 @@ interface TrackedSession {
   info: SessionInfo;
   /** Not started while the Session is `disconnected`. */
   client: AcpClient;
-  /** Unset when this daemon does not know the Harness of a Session from an earlier run. */
-  spawn?: HarnessSpawnConfig;
   /** The user sent a prompt, so the Harness has a conversation to load. */
   prompted: boolean;
   /** Set while the user closes the Session. Its Harness going away is then not an error. */
@@ -130,6 +129,7 @@ function activeStatus({ planMode }: SessionInfo): SessionStatus {
  * - `disconnected` (after a daemon restart) or `errored` -> `initializing` when the user resumes
  */
 export class SessionManager {
+  readonly harnesses: HarnessRegistry;
   private readonly worktreeManager: WorktreeManager;
   private readonly store: SessionStore;
   private readonly listeners = new Set<DaemonEventListener>();
@@ -142,16 +142,15 @@ export class SessionManager {
   constructor(worktreeManager: WorktreeManager, store: SessionStore, options: SessionManagerOptions = {}) {
     this.worktreeManager = worktreeManager;
     this.store = store;
+    this.harnesses = options.harnesses ?? new Map();
     this.cancelTimeoutMs = options.cancelTimeoutMs ?? 45_000;
     this.loadMcpServers = options.loadMcpServers ?? (() => ({ servers: [], warnings: [] }));
 
     store.recoverAfterRestart();
     for (const { info, prompted } of store.listSessions()) {
-      const spawn = options.harnesses?.[info.harness];
       this.sessions.set(info.id, {
         info,
-        client: new AcpClient(spawn ?? { command: '' }),
-        spawn,
+        client: new AcpClient({ command: '' }),
         prompted,
         closing: false,
         resuming: false,
@@ -184,6 +183,7 @@ export class SessionManager {
    */
   async createSession(input: CreateSessionInput): Promise<SessionInfo> {
     this.assertOpen();
+    const spawn = this.getSpawnConfig(input.harness);
 
     const id = randomUUID();
     const worktree = await this.worktreeManager.createWorktree({
@@ -208,11 +208,10 @@ export class SessionManager {
       planMode: !input.skipPlan,
       createdAt: new Date().toISOString(),
     };
-    const client = new AcpClient({ ...input.spawn, cwd: worktree.worktreePath });
+    const client = new AcpClient({ ...spawn, cwd: worktree.worktreePath });
     const session: TrackedSession = {
       info,
       client,
-      spawn: input.spawn,
       prompted: false,
       closing: false,
       resuming: false,
@@ -223,13 +222,17 @@ export class SessionManager {
     this.listen(session);
     this.emit({ type: 'session:status', session: { ...info } });
 
-    let mcpWarnings: string[];
+    let warnings: string[];
     try {
       await client.start();
-      const { servers, warnings } = this.loadMcpServers();
-      const { sessionId, modes, skippedMcpServers } = await client.newSession(worktree.worktreePath, servers);
-      mcpWarnings = [...warnings, ...skippedMcpServers.map(unsupportedMcpServer)];
+      const mcp = this.loadMcpServers();
+      const { sessionId, modes, skippedMcpServers } = await client.newSession(worktree.worktreePath, mcp.servers);
+      warnings = [...mcp.warnings, ...skippedMcpServers.map(unsupportedMcpServer)];
       info.acpSessionId = sessionId;
+      // Now, and not at the first prompt, which the user would then have to write again.
+      if (spawn.authHelp && (await client.checkAuthStatus()) === 'unauthenticated') {
+        warnings.unshift(spawn.authHelp);
+      }
       const targetMode = input.skipPlan ? 'default' : 'plan';
       if (!input.skipPlan && !modes?.availableModes.some((mode) => mode.id === 'plan')) {
         throw new Error('Harness has no plan mode. Skip the Plan to start this Session.');
@@ -248,7 +251,7 @@ export class SessionManager {
     // Registered only now: a Harness that dies during startup rejects the calls above instead.
     client.onClose((error) => this.fail(session, error ?? new Error('Harness closed')));
     this.setStatus(session, 'idle');
-    this.warn(session, mcpWarnings);
+    this.warn(session, warnings);
     return { ...info };
   }
 
@@ -260,7 +263,7 @@ export class SessionManager {
   async resumeSession(sessionId: string): Promise<SessionInfo> {
     this.assertOpen();
     const session = this.requireSession(sessionId);
-    const { info, spawn } = session;
+    const { info } = session;
     if (session.closing) throw new SessionStateError('be resumed', 'closing');
     if (info.status === 'initializing' && !session.resuming) {
       throw new SessionStateError('be resumed', info.status);
@@ -274,7 +277,7 @@ export class SessionManager {
     this.setStatus(session, 'initializing');
     try {
       if (!existsSync(info.worktreePath)) throw new Error(`Worktree is missing: ${info.worktreePath}`);
-      if (!spawn) throw new Error(`Reticle does not know the Harness "${info.harness}"`);
+      const spawn = this.getSpawnConfig(info.harness);
       this.emit({ type: 'session:reset', sessionId });
 
       const previous = session.client;
@@ -494,6 +497,17 @@ export class SessionManager {
 
   private assertOpen(): void {
     if (this.closed) throw new Error('Daemon is shutting down');
+  }
+
+  /** Asks the Harness every time, because its settings can change while the daemon runs. */
+  private getSpawnConfig(harnessId: string): HarnessSpawnConfig {
+    try {
+      const harness = this.harnesses.get(harnessId);
+      if (!harness) throw new Error(`Reticle does not know the Harness "${harnessId}"`);
+      return harness.spawn();
+    } catch (err) {
+      throw new HarnessStartError(err);
+    }
   }
 
   private requireSession(sessionId: string): TrackedSession {

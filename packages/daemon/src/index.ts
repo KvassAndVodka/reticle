@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EnvManager } from './env-manager.ts';
+import { createHarnessRegistry } from './harnesses.ts';
 import { createDaemonServer } from './server.ts';
 import { SessionManager } from './session-state.ts';
 import { SessionStore } from './store.ts';
@@ -17,7 +18,6 @@ const exitOnStdinClose = process.env.RETICLE_EXIT_ON_STDIN_CLOSE === '1';
 // A daemon that a Harness starts must not inherit this.
 delete process.env.RETICLE_EXIT_ON_STDIN_CLOSE;
 const dataDir = path.join(os.homedir(), '.reticle');
-const defaultHarness = { name: 'claude-code', spawn: { command: 'claude-agent-acp' } };
 
 const store = new SessionStore(path.join(dataDir, 'reticle.db'));
 const envManager = new EnvManager(os.homedir(), store);
@@ -37,12 +37,11 @@ const daemon = createDaemonServer({
     new WorktreeManager(path.join(dataDir, 'worktrees')),
     store,
     {
-      harnesses: { [defaultHarness.name]: defaultHarness.spawn },
+      harnesses: createHarnessRegistry(store),
       loadMcpServers: () => envManager.loadMcpServers(),
     },
   ),
   envManager,
-  defaultHarness,
   webDistDir: fs.existsSync(webDistDir) ? webDistDir : undefined,
 });
 

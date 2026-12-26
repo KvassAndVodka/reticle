@@ -141,6 +141,20 @@ export interface Rule {
   updateAvailable?: boolean;
 }
 
+/** `subscription`: the user's own `claude` sign-in. `api-key`: any other credential, billed per token. */
+export type ClaudeAuthMode = 'subscription' | 'api-key';
+
+export interface HarnessInfo {
+  id: string;
+  name: string;
+  /** Installed on this computer. */
+  available: boolean;
+  /** The command that installs it. Set only when it is not available. */
+  installHint?: string;
+  /** Unset for a Harness without auth modes. Never holds a credential. */
+  auth?: { mode: ClaudeAuthMode; hasApiKeyEnv: boolean };
+}
+
 export type DaemonEvent =
   | { type: 'session:status'; session: SessionInfo }
   /** A new Harness takes over. It can replay the output from the start, so drop what is there. */
@@ -156,7 +170,17 @@ export type CheckpointResolution = { checkpointId: string } & (
 
 export interface DaemonClient {
   listSessions(): Promise<SessionInfo[]>;
-  createSession(input: { repoPath?: string; name?: string; skipPlan?: boolean }): Promise<SessionInfo>;
+  /** Without `harness`, the daemon uses its default one. */
+  createSession(input: {
+    harness?: string;
+    repoPath?: string;
+    name?: string;
+    skipPlan?: boolean;
+  }): Promise<SessionInfo>;
+  /** The default Harness is first. */
+  listHarnesses(): Promise<HarnessInfo[]>;
+  /** Applies to Sessions that are created or resumed from then on. */
+  updateHarness(id: string, settings: { authMode: ClaudeAuthMode }): Promise<HarnessInfo>;
   /** Rejects with status 409 when closing would lose work and `force` is not set. */
   closeSession(sessionId: string, options?: { force?: boolean }): Promise<void>;
   sendPrompt(sessionId: string, text: string): Promise<void>;
@@ -220,6 +244,20 @@ export function createBrowserDaemonClient(baseUrl = ''): DaemonClient {
       if (!res.ok) throw await responseError(res, 'Failed to create session');
       const data = (await res.json()) as { session: SessionInfo };
       return data.session;
+    },
+    async listHarnesses() {
+      const res = await fetch(`${baseUrl}/api/harnesses`);
+      if (!res.ok) throw await responseError(res, 'Failed to load Harnesses');
+      return ((await res.json()) as { harnesses: HarnessInfo[] }).harnesses;
+    },
+    async updateHarness(id, settings) {
+      const res = await fetch(`${baseUrl}/api/harnesses/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(settings),
+      });
+      if (!res.ok) throw await responseError(res, 'Failed to save the setting');
+      return ((await res.json()) as { harness: HarnessInfo }).harness;
     },
     async closeSession(sessionId, { force = false } = {}) {
       const query = force ? '?force=true' : '';

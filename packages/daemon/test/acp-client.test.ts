@@ -1,9 +1,21 @@
-import { afterEach, expect, it, vi } from 'vitest';
-import { AcpClient } from '../src/acp-client.ts';
+import { fileURLToPath } from 'node:url';
+import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
+import { AcpClient, type PermissionRequest } from '../src/acp-client.ts';
+import type { HarnessSpawnConfig } from '../src/types.ts';
 
 const nodeScript = (script: string) => ({ command: 'node', args: ['-e', script] });
+const fakeHarness = fileURLToPath(new URL('fixtures/fake-acp-harness.mjs', import.meta.url));
 
 afterEach(() => vi.unstubAllEnvs());
+
+/** A started client of the fake Harness. */
+async function startFake(flags: string[] = [], config: Partial<HarnessSpawnConfig> = {}): Promise<AcpClient> {
+  const client = new AcpClient({ command: 'node', args: [fakeHarness, ...flags], ...config });
+  onTestFinished(() => client.close());
+  await client.start();
+  return client;
+}
 
 it('kills a Harness that never answers initialize', async () => {
   const client = new AcpClient(nodeScript('setInterval(() => {}, 1000)'), { startupTimeoutMs: 100 });
@@ -61,10 +73,77 @@ it('runs the Harness process in the configured cwd', async () => {
   await expect(client.start()).rejects.toThrow(/cwd=\/$/);
 });
 
-it('reports exit code and stderr on startup failure, and hides RETICLE_TOKEN from the Harness', async () => {
-  vi.stubEnv('RETICLE_TOKEN', 'secret-token');
-  const client = new AcpClient(
-    nodeScript("console.error('token=' + process.env.RETICLE_TOKEN); process.exitCode = 1"),
-  );
-  await expect(client.start()).rejects.toThrow('Harness exited with code 1: token=undefined');
+it('reports exit code and stderr on startup failure, and hides variables from the Harness', async () => {
+  const names = ['RETICLE_TOKEN', 'RETICLE_EXIT_ON_STDIN_CLOSE', 'UNSET_A', 'UNSET_B', 'KEPT'];
+  for (const name of names) vi.stubEnv(name, 'value');
+  const client = new AcpClient({
+    ...nodeScript(
+      `console.error('env=' + ${JSON.stringify(names)}.filter((name) => name in process.env)); process.exitCode = 1`,
+    ),
+    env: { UNSET_B: 'also from the config' },
+    unsetEnv: ['UNSET_A', 'UNSET_B'],
+  });
+  await expect(client.start()).rejects.toThrow(/^Harness exited with code 1: env=KEPT$/);
+});
+
+it('reports the sign-in state, and "unknown" when the Harness does not support that', async () => {
+  expect(await (await startFake()).checkAuthStatus()).toBe('authenticated');
+  expect(await (await startFake(['--signed-out'])).checkAuthStatus()).toBe('unauthenticated');
+  expect(await (await startFake(['--no-auth-status'])).checkAuthStatus()).toBe('unknown');
+  // A Harness that died is not one that cannot tell.
+  const dead = await startFake();
+  dead['child']!.kill('SIGKILL');
+  await expect(dead.checkAuthStatus()).rejects.toThrow('killed by SIGKILL');
+});
+
+it('replaces only "Authentication required" with the help of the Harness', async () => {
+  const signedOut = await startFake(['--signed-out'], { authHelp: 'Please sign in' });
+  const { sessionId } = await signedOut.newSession('/tmp');
+  await expect(signedOut.prompt(sessionId, 'hi')).rejects.toThrow(/^Please sign in$/);
+
+  const signedIn = await startFake([], { authHelp: 'Please sign in' });
+  await expect(signedIn.loadSession('old', '/tmp')).rejects.toThrow('No conversation found');
+
+  const withoutHelp = await startFake(['--signed-out', '--hide-claude-auth']);
+  await expect(withoutHelp.newSession('/tmp')).rejects.toThrow('Authentication required');
+});
+
+it.each<[string, Partial<RequestPermissionRequest['toolCall']>, Partial<PermissionRequest>]>([
+  [
+    'ExitPlanMode with content',
+    {
+      name: 'ExitPlanMode',
+      title: 'Approve Plan',
+      content: [{ type: 'content', content: { type: 'text', text: '# From content' } }],
+      rawInput: { plan: '# From input' },
+    },
+    { plan: '# From content' },
+  ],
+  [
+    'ExitPlanMode with only its input',
+    { name: 'ExitPlanMode', title: 'Approve Plan', content: [], rawInput: { plan: '# From input' } },
+    { plan: '# From input' },
+  ],
+  [
+    'EnterPlanMode by name',
+    { name: 'EnterPlanMode', title: 'Plan', content: [], rawInput: {} },
+    { plan: undefined, title: 'Enter plan mode (reject to start implementing now)' },
+  ],
+  [
+    'EnterPlanMode by title',
+    { title: 'EnterPlanMode' },
+    { plan: undefined, title: 'Enter plan mode (reject to start implementing now)' },
+  ],
+  ['another mode change', { title: 'Other', rawInput: { plan: 5 } }, { plan: undefined, title: 'Other' }],
+])('describes %s', async (_, toolCall, expected) => {
+  const client = new AcpClient({ command: '' });
+  const handler = vi.fn(() => 'reject_once' as const);
+  client.onPermissionRequest(handler);
+  const request: RequestPermissionRequest = {
+    sessionId: 's',
+    toolCall: { toolCallId: 't', kind: 'switch_mode', ...toolCall },
+    options: [],
+  };
+  await client['decidePermission'](request, new AbortController().signal);
+  expect(handler).toHaveBeenCalledWith(expect.objectContaining(expected), expect.anything());
 });

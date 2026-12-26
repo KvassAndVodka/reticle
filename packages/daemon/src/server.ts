@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import { EnvConflictError, EnvRequestError, type EnvManager } from './env-manager.ts';
+import { describeHarness, type HarnessRegistry } from './harnesses.ts';
 import {
   HarnessStartError,
   SessionNotFoundError,
@@ -12,7 +13,7 @@ import {
   type CheckpointResolution,
   type SessionManager,
 } from './session-state.ts';
-import type { DaemonEvent, HarnessSpawnConfig, SessionHistory } from './types.ts';
+import type { DaemonEvent, SessionHistory } from './types.ts';
 import { DirtyWorktreeError, InvalidRepositoryError } from './worktree-manager.ts';
 
 export interface DaemonServerOptions {
@@ -23,10 +24,6 @@ export interface DaemonServerOptions {
   defaultRepoPath: string;
   sessionManager: SessionManager;
   envManager: EnvManager;
-  defaultHarness: {
-    name: string;
-    spawn: HarnessSpawnConfig;
-  };
   /** The built web UI. Without it, the daemon serves only the API. */
   webDistDir?: string;
 }
@@ -186,10 +183,18 @@ function parsePaths(body: Record<string, unknown>, key: string): string[] {
   return value;
 }
 
+/** The id that the client sent. Without one, the default Harness. */
+function parseHarnessId(id: unknown, harnesses: HarnessRegistry): string {
+  if (id === undefined) return [...harnesses.keys()][0];
+  if (typeof id !== 'string' || !harnesses.has(id)) throw new BadRequestError('Unknown Harness');
+  return id;
+}
+
 export function createDaemonServer(options: DaemonServerOptions) {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 0;
   const requireAuth = !isLocalHost(host);
+  const { harnesses } = options.sessionManager;
 
   if (requireAuth && !options.authToken) {
     throw new Error(`Refusing to bind to non-localhost "${host}" without authToken`);
@@ -283,11 +288,10 @@ export function createDaemonServer(options: DaemonServerOptions) {
         }
         const repoPath = typeof body.repoPath === 'string' ? body.repoPath.trim() : '';
         const session = await options.sessionManager.createSession({
-          harness: options.defaultHarness.name,
+          harness: parseHarnessId(body.harness, harnesses),
           repoPath: repoPath || options.defaultRepoPath,
           name: typeof body.name === 'string' ? body.name : undefined,
           skipPlan,
-          spawn: options.defaultHarness.spawn,
         });
         sendJson(res, 201, { session });
         return;
@@ -350,6 +354,28 @@ export function createDaemonServer(options: DaemonServerOptions) {
         }
         options.sessionManager.interject(interjectMatch[1], text);
         sendJson(res, 202, { ok: true });
+        return;
+      }
+
+      if (method === 'GET' && url.pathname === '/api/harnesses') {
+        sendJson(res, 200, { harnesses: [...harnesses.values()].map(describeHarness) });
+        return;
+      }
+
+      const harnessMatch = url.pathname.match(/^\/api\/harnesses\/([^/]+)$/);
+      if (method === 'PUT' && harnessMatch) {
+        const harness = harnesses.get(harnessMatch[1]);
+        if (!harness) {
+          sendJson(res, 404, { error: 'Unknown Harness' });
+          return;
+        }
+        const { authMode } = await readJsonBody(req);
+        if (!harness.setAuthMode) throw new BadRequestError(`${harness.name} has no auth mode`);
+        if (authMode !== 'subscription' && authMode !== 'api-key') {
+          throw new BadRequestError('authMode must be "subscription" or "api-key"');
+        }
+        harness.setAuthMode(authMode);
+        sendJson(res, 200, { harness: describeHarness(harness) });
         return;
       }
 

@@ -5,6 +5,7 @@ import {
   type DaemonClient,
   type DaemonEvent,
   type EnvReport,
+  type HarnessInfo,
   type SessionInfo,
   type SessionStatus,
 } from './daemon-client';
@@ -264,6 +265,11 @@ export function App({ client }: AppProps) {
   const [newName, setNewName] = useState('');
   /** Kept after a Session starts: the next one is often in the same repository. */
   const [repoPath, setRepoPath] = useState('');
+  const [harnesses, setHarnesses] = useState<HarnessInfo[]>([]);
+  /** Unset until the user picks one. */
+  const [harnessId, setHarnessId] = useState<string>();
+  const harness =
+    harnesses.find(({ id }) => id === harnessId) ?? harnesses.find(({ available }) => available) ?? harnesses[0];
   const [skipPlan, setSkipPlan] = useState(false);
   const [creating, setCreating] = useState(false);
   /** Errors that belong to no Session: loading the list, or creating a Session. */
@@ -347,6 +353,14 @@ export function App({ client }: AppProps) {
     }
   }, [client]);
 
+  const loadHarnesses = useCallback(async () => {
+    try {
+      setHarnesses(await client.listHarnesses());
+    } catch (err) {
+      setAppError(errorText(err, 'Failed to load Harnesses'));
+    }
+  }, [client]);
+
   useEffect(() => {
     let active = true;
     client
@@ -361,12 +375,13 @@ export function App({ client }: AppProps) {
     void loadEnv().then((report) => {
       if (active && report?.consent === null) dispatch({ type: 'showEnv', open: true });
     });
+    void loadHarnesses();
     const unsubscribe = client.subscribe(dispatch);
     return () => {
       active = false;
       unsubscribe();
     };
-  }, [client, loadEnv]);
+  }, [client, loadEnv, loadHarnesses]);
 
   useEffect(() => {
     if (!envOpen) return;
@@ -440,6 +455,7 @@ export function App({ client }: AppProps) {
     setCreating(true);
     try {
       const session = await client.createSession({
+        harness: harness?.id,
         name: newName.trim() || undefined,
         repoPath: repoPath.trim() || undefined,
         skipPlan: skipPlan || undefined,
@@ -451,6 +467,8 @@ export function App({ client }: AppProps) {
       setAppError(errorText(err, 'Failed to start Session'));
     } finally {
       setCreating(false);
+      // The user can have installed the missing Harness since the last load.
+      if (harness?.available === false) void loadHarnesses();
     }
   }
 
@@ -546,6 +564,31 @@ export function App({ client }: AppProps) {
             value={repoPath}
             onChange={(e) => setRepoPath(e.target.value)}
           />
+          {harness && (
+            <select
+              aria-label="Harness"
+              aria-describedby={harness.available ? undefined : 'harness-install'}
+              value={harness.id}
+              onChange={(e) => setHarnessId(e.target.value)}
+            >
+              {harnesses.map(({ id, name, available }) => (
+                <option key={id} value={id} disabled={!available}>
+                  {available ? name : `${name} (not installed)`}
+                </option>
+              ))}
+            </select>
+          )}
+          {harness?.available === false && (
+            <p id="harness-install" className="meta">
+              {harness.name} is not installed.
+              {harness.installHint && (
+                <>
+                  {' '}
+                  Run <code>{harness.installHint}</code>
+                </>
+              )}
+            </p>
+          )}
           <label>
             <input type="checkbox" checked={skipPlan} onChange={(e) => setSkipPlan(e.target.checked)} />
             Skip plan
@@ -620,6 +663,7 @@ export function App({ client }: AppProps) {
           onClick={() => {
             dispatch({ type: 'showEnv', open: true });
             void loadEnv();
+            void loadHarnesses();
           }}
         >
           Environment
@@ -637,6 +681,10 @@ export function App({ client }: AppProps) {
           isOpen={envOpen}
           report={env}
           loadError={envError}
+          harnesses={harnesses}
+          onHarness={(updated) =>
+            setHarnesses((current) => current.map((each) => (each.id === updated.id ? updated : each)))
+          }
           onReport={setEnv}
           onReload={loadEnv}
           onClose={() => dispatch({ type: 'showEnv', open: false })}

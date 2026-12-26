@@ -44,15 +44,20 @@ it.each(['SIGINT', 'SIGTERM', 'SIGHUP'] as const)(
   'runs under Node type stripping and stops on %s',
   async (signal) => {
     const home = createTempDir();
+    const bin = gitOnlyPath();
+    // Without this, the daemon would find an adapter that is installed next to Node.
+    fs.writeFileSync(path.join(bin, 'claude-agent-acp'), '#!/bin/sh\necho broken adapter >&2\nexit 1\n', {
+      mode: 0o755,
+    });
     const { baseUrl, stop } = await startDaemon({
-      PATH: gitOnlyPath(),
+      PATH: bin,
       HOME: home,
       INIT_CWD: createTempRepo(),
     });
 
     const created = await fetch(`${baseUrl}/api/sessions`, { method: 'POST' });
     expect(created.status).toBe(502);
-    expect(await created.json()).toEqual({ error: expect.stringContaining('claude-agent-acp') });
+    expect(await created.json()).toEqual({ error: expect.stringContaining('broken adapter') });
     expect(await (await fetch(`${baseUrl}/api/sessions`)).json()).toEqual({ sessions: [] });
     // The worktree root is under HOME, and the failed Session left nothing in it.
     expect(fs.readdirSync(path.join(home, '.reticle', 'worktrees'))).toEqual([]);

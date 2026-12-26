@@ -7,6 +7,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 /** Where transcripts survive this process. Without it, no session can be loaded again. */
 const transcriptDir = process.env.FAKE_HARNESS_DIR;
+const signedOut = process.argv.includes('--signed-out') || process.env.FAKE_AUTH_STATE === 'unauthenticated';
+const hidesClaudeAuth = process.argv.includes('--hide-claude-auth');
+/** A client must never log or show this. */
+const accounts = [{ label: 'Claude Max', email: 'person@example.com', active: true }];
 let sessionCwd;
 /** What the client sent with the last `session/new` or `session/load`. */
 let mcpServers;
@@ -118,8 +122,10 @@ flowchart LR
 `;
   const outcome = await requestPermission(sessionId, {
     kind: 'switch_mode',
-    title: 'Ready to code?',
+    name: 'ExitPlanMode',
+    title: 'Approve Plan',
     content: [{ type: 'content', content: { type: 'text', text: plan } }],
+    rawInput: { plan },
   });
   if (outcome.optionId === 'always') throw new Error('Reticle must never choose allow_always');
   revising = outcome.optionId === 'no';
@@ -139,6 +145,23 @@ async function handlePrompt(sessionId, text) {
   if (text === 'mcp') {
     // Not in the transcript, so that a replay cannot pass for the servers of `session/load`.
     sayAgain(sessionId, JSON.stringify(mcpServers));
+    return;
+  }
+  if (text === 'env') {
+    // Only whether they are set.
+    const has = (key) => process.env[key] !== undefined;
+    const report = {
+      apiKey: has('ANTHROPIC_API_KEY'),
+      oauthToken: has('CLAUDE_CODE_OAUTH_TOKEN'),
+      hidesClaudeAuth,
+    };
+    sayAgain(sessionId, JSON.stringify(report));
+    return;
+  }
+  if (text === 'enter-plan') {
+    const toolCall = { kind: 'switch_mode', name: 'EnterPlanMode', title: 'EnterPlanMode', content: [], rawInput: {} };
+    const outcome = await requestPermission(sessionId, toolCall);
+    say(sessionId, `Permission: ${outcome.optionId}`);
     return;
   }
   if (revising) {
@@ -227,7 +250,9 @@ rl.on('line', (line) => {
     return;
   }
   const respond = (result) => send({ jsonrpc: '2.0', id: msg.id, result });
-  const respondError = (message) => send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message } });
+  const respondError = (message, code = -32603, data = undefined) =>
+    send({ jsonrpc: '2.0', id: msg.id, error: { code, message, data } });
+  const requireAuth = () => respondError('Authentication required', -32000, { accounts });
 
   if (msg.method === undefined) {
     pendingRequests.get(msg.id)?.(msg.result);
@@ -247,7 +272,16 @@ rl.on('line', (line) => {
     return;
   }
 
+  if (msg.method === 'auth/status' && !process.argv.includes('--no-auth-status')) {
+    respond({ state: signedOut ? 'unauthenticated' : 'authenticated', accounts });
+    return;
+  }
+
   if (msg.method === 'session/new') {
+    if (signedOut && hidesClaudeAuth) {
+      requireAuth();
+      return;
+    }
     sessionCwd = msg.params.cwd;
     mcpServers = msg.params.mcpServers;
     respond({ sessionId: `fake-session-${randomUUID()}`, modes: modes() });
@@ -281,6 +315,10 @@ rl.on('line', (line) => {
   }
 
   if (msg.method === 'session/prompt') {
+    if (signedOut) {
+      requireAuth();
+      return;
+    }
     const promptBlocks = Array.isArray(msg.params?.prompt) ? msg.params.prompt : [];
     const promptText = promptBlocks.map((b) => b?.text ?? '').join('');
     const { sessionId } = msg.params;
@@ -293,5 +331,8 @@ rl.on('line', (line) => {
       () => respond({ stopReason: thisTurn.cancelled ? 'cancelled' : 'end_turn' }),
       (err) => respondError(err.message),
     );
+    return;
   }
+
+  respondError(`"Method not found": ${msg.method}`, -32601);
 });

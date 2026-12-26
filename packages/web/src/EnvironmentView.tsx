@@ -3,7 +3,9 @@ import {
   DaemonRequestError,
   type DaemonClient,
   type EnvReport,
+  type ClaudeAuthMode,
   type EnvTarget,
+  type HarnessInfo,
   type Rule,
   type RuleName,
 } from './daemon-client';
@@ -102,6 +104,84 @@ function ConsentForm({
         )}
       </div>
     </form>
+  );
+}
+
+const AUTH_MODES: Array<{ mode: ClaudeAuthMode; label: string; description: string }> = [
+  {
+    mode: 'subscription',
+    label: 'Subscription',
+    description: 'Uses your own Claude Code sign-in from the terminal. Claude Code does not get ANTHROPIC_API_KEY.',
+  },
+  {
+    mode: 'api-key',
+    label: 'API key',
+    description: "Uses ANTHROPIC_API_KEY from the daemon's environment. You pay for each token.",
+  },
+];
+
+/** The daemon says only whether there is a key. The key itself never gets here. */
+function AuthSettings({
+  client,
+  harness: { id, name },
+  auth,
+  onHarness,
+}: {
+  client: DaemonClient;
+  harness: HarnessInfo;
+  auth: NonNullable<HarnessInfo['auth']>;
+  onHarness: (harness: HarnessInfo) => void;
+}) {
+  const title = `${name} authentication`;
+  const [error, setError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+
+  async function handleChange(authMode: ClaudeAuthMode) {
+    // Not `disabled` instead: that would drop the keyboard focus.
+    if (isSaving) return;
+    setIsSaving(true);
+    setError(null);
+    try {
+      onHarness(await client.updateHarness(id, { authMode }));
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  return (
+    <section aria-label={title}>
+      <h3>{title}</h3>
+      <div role="radiogroup" aria-label={title} className="auth-modes">
+        {AUTH_MODES.map(({ mode, label, description }) => (
+          <div key={mode}>
+            <label>
+              <input
+                type="radio"
+                name={`auth-${id}`}
+                aria-describedby={`auth-${id}-${mode}`}
+                checked={auth.mode === mode}
+                onChange={() => void handleChange(mode)}
+              />
+              {label}
+            </label>
+            <p id={`auth-${id}-${mode}`} className="meta">
+              {description}
+            </p>
+          </div>
+        ))}
+      </div>
+      <p>
+        <code>ANTHROPIC_API_KEY</code>: {auth.hasApiKeyEnv ? 'set' : 'not set'} in the daemon's environment
+      </p>
+      <p className="meta">A change applies to the next Session that you create or resume.</p>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </section>
   );
 }
 
@@ -247,6 +327,8 @@ export function EnvironmentView({
   isOpen,
   report,
   loadError,
+  harnesses,
+  onHarness,
   onReport,
   onReload,
   onClose,
@@ -256,6 +338,9 @@ export function EnvironmentView({
   /** Unset until it is loaded. */
   report?: EnvReport;
   loadError: string | null;
+  harnesses: HarnessInfo[];
+  /** A setting of this Harness changed. */
+  onHarness: (harness: HarnessInfo) => void;
   onReport: (report: EnvReport) => void;
   onReload: () => void;
   onClose: () => void;
@@ -337,6 +422,18 @@ export function EnvironmentView({
             ))}
           </ul>
         </section>
+      )}
+      {harnesses.map(
+        (harness) =>
+          harness.auth && (
+            <AuthSettings
+              key={harness.id}
+              client={client}
+              harness={harness}
+              auth={harness.auth}
+              onHarness={onHarness}
+            />
+          ),
       )}
       {report && report.warnings.length > 0 && (
         <section aria-label="Warnings" className="diff-warning">

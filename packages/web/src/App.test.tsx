@@ -10,6 +10,7 @@ import {
   type DiffFile,
   type EnvReport,
   type EnvTarget,
+  type HarnessInfo,
   type Rule,
   type SessionDiff,
   type SessionInfo,
@@ -75,7 +76,12 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
   /** Answers GET and PUT /api/env/rules/:name. */
   let rules: Record<string, Rule>;
   let putRule: (name: string) => Response;
+  /** Answers GET /api/harnesses, and PUT to the paths below it. */
+  let harnesses: HarnessInfo[];
+  let putHarness: (body: { authMode: 'subscription' | 'api-key' }) => Response;
   const fetchStub = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/harnesses') return Response.json({ harnesses });
+    if (url.startsWith('/api/harnesses/')) return putHarness(JSON.parse(String(init?.body)));
     if (url === '/api/env') return Response.json(env);
     if (url.startsWith('/api/env/rules/')) {
       const name = url.split('/').at(-1)!;
@@ -111,6 +117,8 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
       'reticle-plan': { content: '# Plan', exists: true, revision: 'p1', path: '/home/me/plan/SKILL.md' },
     };
     putRule = (name) => Response.json(rules[name]);
+    harnesses = [];
+    putHarness = () => Response.json({}, { status: 404 });
     fetchStub.mockClear();
     vi.stubGlobal('fetch', fetchStub);
     vi.stubGlobal('WebSocket', StubWebSocket);
@@ -200,6 +208,48 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
     await user.type(pathInput, ' /home/me/my repo ');
     await user.click(newSessionButton());
     await waitFor(() => expect(bodies()).toEqual([{}, { repoPath: '/home/me/my repo' }]));
+  });
+
+  describe('Harness selection', () => {
+    const claude: HarnessInfo = { id: 'claude-code', name: 'Claude Code', available: true };
+    const other: HarnessInfo = { id: 'other', name: 'Other', available: true };
+    const missing: HarnessInfo = { ...claude, available: false, installHint: 'npm install -g the-adapter' };
+    const select = () => screen.findByRole('combobox', { name: 'Harness' });
+    const created = () =>
+      fetchStub.mock.calls
+        .filter(([url, init]) => url === '/api/sessions' && init?.method === 'POST')
+        .map(([, init]) => JSON.parse(String(init?.body)));
+
+    it('starts the Harness that the user picks, and the first one by default', async () => {
+      harnesses = [claude, other];
+      const user = await renderWith();
+      expect(await select()).toHaveValue('claude-code');
+      await user.click(newSessionButton());
+      await waitFor(() => expect(newSessionButton()).toBeEnabled());
+      await user.selectOptions(await select(), 'Other');
+      await user.click(newSessionButton());
+      await waitFor(() => expect(created()).toEqual([{ harness: 'claude-code' }, { harness: 'other' }]));
+    });
+
+    it('does not offer a Harness that is not installed', async () => {
+      harnesses = [missing, other];
+      await renderWith();
+      expect(await select()).toHaveValue('other');
+      expect(screen.getByRole('option', { name: 'Claude Code (not installed)' })).toBeDisabled();
+      expect(screen.queryByText(/npm install/)).toBeNull();
+    });
+
+    it('shows how to install the only Harness, until it is installed', async () => {
+      harnesses = [missing];
+      const user = await renderWith();
+      expect(await select()).toHaveAccessibleDescription(
+        'Claude Code is not installed. Run npm install -g the-adapter',
+      );
+      harnesses = [claude];
+      await user.click(newSessionButton());
+      await waitFor(() => expect(screen.queryByText(/npm install/)).toBeNull());
+      expect(screen.getByRole('option', { name: 'Claude Code' })).toBeEnabled();
+    });
   });
 
   it('asks before the page closes only while a Session is active, also one in the background', async () => {
@@ -864,6 +914,36 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
       const status = screen.getByRole('region', { name: 'Sync status' });
       expect(status).toHaveTextContent('your own file is there');
       expect(within(status).queryByRole('button')).toBeNull();
+    });
+
+    it('changes how Claude Code signs in, and shows only whether there is a key', async () => {
+      const claude: HarnessInfo = {
+        id: 'claude-code',
+        name: 'Claude Code',
+        available: true,
+        auth: { mode: 'subscription', hasApiKeyEnv: false },
+      };
+      harnesses = [claude, { id: 'other', name: 'Other', available: true }];
+      const user = await openEnvironment(one);
+      const settings = screen.getByRole('region', { name: 'Claude Code authentication' });
+      const radio = (name: string) => within(settings).getByRole('radio', { name });
+      expect(screen.queryByRole('region', { name: 'Other authentication' })).toBeNull();
+      expect(radio('Subscription')).toBeChecked();
+      expect(settings).toHaveTextContent("ANTHROPIC_API_KEY: not set in the daemon's environment");
+      expect(settings).toHaveTextContent('applies to the next Session that you create or resume');
+
+      putHarness = () => Response.json({ error: 'disk full' }, { status: 500 });
+      await user.click(radio('API key'));
+      expect(await within(settings).findByRole('alert')).toHaveTextContent('disk full');
+      expect(radio('Subscription')).toBeChecked();
+
+      putHarness = ({ authMode }) =>
+        Response.json({ harness: { ...claude, auth: { mode: authMode, hasApiKeyEnv: true } } });
+      await user.click(radio('API key'));
+      await waitFor(() => expect(radio('API key')).toBeChecked());
+      expect(within(settings).queryByRole('alert')).toBeNull();
+      expect(settings).toHaveTextContent("ANTHROPIC_API_KEY: set in the daemon's environment");
+      expect(sent('PUT', '/api/harnesses/claude-code')).toEqual([{ authMode: 'api-key' }, { authMode: 'api-key' }]);
     });
 
     it('keeps drafts while the user works in Sessions, and saves them', async () => {

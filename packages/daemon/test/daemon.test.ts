@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { EnvManager } from '../src/env-manager.ts';
+import { createHarnessRegistry, type HarnessRegistry } from '../src/harnesses.ts';
 import { createDaemonServer, type DaemonServerOptions } from '../src/server.ts';
 import { SessionManager } from '../src/session-state.ts';
 import { SessionStore } from '../src/store.ts';
@@ -12,6 +13,8 @@ import type {
   CheckpointHistoryEntry,
   DaemonEvent,
   EnvReport,
+  HarnessInfo,
+  HarnessSpawnConfig,
   Rule,
   SessionDiff,
   SessionInfo,
@@ -21,7 +24,19 @@ import { createTempDir, createTempRepo, createUnbornRepo, git } from './git-repo
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fakeHarnessPath = path.join(__dirname, 'fixtures', 'fake-acp-harness.mjs');
-const defaultHarness = { name: 'fake', spawn: { command: 'node', args: [fakeHarnessPath] } };
+/** A registry with one Harness, `fake`: the fake ACP Harness, unless `spawn` says otherwise. */
+const fakeHarnesses = (spawn: Partial<HarnessSpawnConfig> = {}): HarnessRegistry =>
+  new Map([
+    [
+      'fake',
+      {
+        id: 'fake',
+        name: 'Fake',
+        isAvailable: () => true,
+        spawn: () => ({ command: 'node', args: [fakeHarnessPath], ...spawn }),
+      },
+    ],
+  ]);
 const createStore = () => new SessionStore(path.join(createTempDir(), 'reticle.db'));
 
 describe('Reticle daemon HTTP + WebSocket seam', () => {
@@ -35,8 +50,12 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
 
   async function startDaemon({
     cancelTimeoutMs,
+    harnesses = () => fakeHarnesses({ env: { FAKE_HARNESS_DIR: createTempDir() } }),
     ...overrides
-  }: Partial<DaemonServerOptions> & { cancelTimeoutMs?: number } = {}) {
+  }: Partial<DaemonServerOptions> & {
+    cancelTimeoutMs?: number;
+    harnesses?: (store: SessionStore) => HarnessRegistry;
+  } = {}) {
     const repo = createTempRepo();
     const worktreeRoot = createTempDir();
     const worktreeManager = new WorktreeManager(worktreeRoot);
@@ -45,15 +64,12 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     const envManager = new EnvManager(homeDir, store);
     const sessionManager = new SessionManager(worktreeManager, store, {
       cancelTimeoutMs,
+      harnesses: harnesses(store),
       loadMcpServers: () => envManager.loadMcpServers(),
     });
     const daemon = createDaemonServer({
       sessionManager,
       envManager,
-      defaultHarness: {
-        name: 'fake',
-        spawn: { ...defaultHarness.spawn, env: { FAKE_HARNESS_DIR: createTempDir() } },
-      },
       defaultRepoPath: repo,
       ...overrides,
     });
@@ -158,7 +174,6 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
           host: '0.0.0.0',
           sessionManager: new SessionManager(new WorktreeManager('/unused'), store),
           envManager: new EnvManager('/unused', store),
-          defaultHarness,
           defaultRepoPath: '/unused',
         }),
       ).toThrow(/authToken/i);
@@ -342,7 +357,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     const { baseUrl, wsUrl, repo, worktreeRoot } = await startDaemon();
     const { events } = await openWs(wsUrl);
 
-    const session = await createSession(baseUrl, { harness: 'mislabeled', name: ' Fix login ' });
+    const session = await createSession(baseUrl, { name: ' Fix login ' });
     const id8 = session.id.slice(0, 8);
     expect(session).toMatchObject({
       name: 'Fix login',
@@ -404,7 +419,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
 
   it('returns 502 and leaves nothing behind when the Harness cannot start', async () => {
     const { baseUrl, wsUrl, repo, worktreeRoot } = await startDaemon({
-      defaultHarness: { name: 'missing', spawn: { command: 'reticle-no-such-command' } },
+      harnesses: () => fakeHarnesses({ command: 'reticle-no-such-command' }),
     });
     const { events } = await openWs(wsUrl);
     const res = await postJson(`${baseUrl}/api/sessions`, {});
@@ -471,7 +486,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
 
     it('refuses a Harness without plan mode, unless skipPlan is set', async () => {
       const { baseUrl, worktreeRoot } = await startDaemon({
-        defaultHarness: { name: 'fake', spawn: { command: 'node', args: [fakeHarnessPath, '--no-plan-mode'] } },
+        harnesses: () => fakeHarnesses({ args: [fakeHarnessPath, '--no-plan-mode'] }),
       });
       const res = await postJson(`${baseUrl}/api/sessions`, {});
       expect(res.status).toBe(502);
@@ -1277,14 +1292,11 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
 
     it('gives the shared MCP servers to session/new and session/load, and names the ones it skips', async () => {
       const { baseUrl, wsUrl, homeDir } = await startDaemon({
-        defaultHarness: {
-          name: 'fake',
-          spawn: {
-            command: 'node',
+        harnesses: () =>
+          fakeHarnesses({
             args: [fakeHarnessPath, '--mcp-http'],
             env: { FAKE_HARNESS_DIR: createTempDir() },
-          },
-        },
+          }),
       });
       const { events } = await openWs(wsUrl);
       writeMcp(homeDir, {
@@ -1327,6 +1339,166 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     });
   });
 
+  // harnesses.test.ts tests the registry itself.
+  describe('Harnesses', () => {
+    const SIGN_IN = 'Claude Code is not signed in. Run `claude` in a terminal';
+    const EMAIL = 'person@example.com';
+
+    afterEach(() => vi.unstubAllEnvs());
+
+    /** Start a daemon with the real registry, and the fake Harness on PATH as Claude's adapter. */
+    async function startClaudeDaemon(flags = '') {
+      const bin = createTempDir();
+      fs.writeFileSync(
+        path.join(bin, 'claude-agent-acp'),
+        `#!/bin/sh\nexec "${process.execPath}" "${fakeHarnessPath}" ${flags} "$@"\n`,
+        { mode: 0o755 },
+      );
+      vi.stubEnv('PATH', `${bin}${path.delimiter}${process.env.PATH}`);
+      vi.stubEnv('FAKE_HARNESS_DIR', createTempDir());
+      return { ...(await startDaemon({ harnesses: createHarnessRegistry })), bin };
+    }
+
+    const putHarness = (baseUrl: string, id: string, body: unknown) =>
+      fetch(`${baseUrl}/api/harnesses/${id}`, { method: 'PUT', body: JSON.stringify(body) });
+    const listHarnesses = async (baseUrl: string) => {
+      const res = await fetch(`${baseUrl}/api/harnesses`);
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { harnesses: HarnessInfo[] }).harnesses;
+    };
+
+    it('lists Harnesses and stores the auth mode, but never a credential', async () => {
+      vi.stubEnv('ANTHROPIC_API_KEY', 'sk-secret');
+      const { baseUrl, store } = await startClaudeDaemon();
+      const claude = { id: 'claude-code', name: 'Claude Code', available: true };
+      const auth = { mode: 'subscription', hasApiKeyEnv: true };
+      expect(await listHarnesses(baseUrl)).toEqual([{ ...claude, auth }]);
+
+      for (const body of [{}, { authMode: 'other' }, { authMode: null }, { authMode: ['api-key'] }]) {
+        expect((await putHarness(baseUrl, 'claude-code', body)).status).toBe(400);
+      }
+      expect((await putHarness(baseUrl, 'missing', { authMode: 'api-key' })).status).toBe(404);
+      expect(await listHarnesses(baseUrl)).toEqual([{ ...claude, auth }]);
+
+      const setSetting = vi.spyOn(store, 'setSetting');
+      const res = await putHarness(baseUrl, 'claude-code', { authMode: 'api-key' });
+      expect(res.status).toBe(200);
+      const changed = { ...claude, auth: { ...auth, mode: 'api-key' } };
+      expect(await res.json()).toEqual({ harness: changed });
+      expect(await listHarnesses(baseUrl)).toEqual([changed]);
+      expect(setSetting.mock.calls).toEqual([['claudeAuthMode', 'api-key']]);
+    });
+
+    it('refuses an auth mode for a Harness that has none', async () => {
+      const { baseUrl } = await startDaemon();
+      expect(await listHarnesses(baseUrl)).toEqual([{ id: 'fake', name: 'Fake', available: true }]);
+      expect((await putHarness(baseUrl, 'fake', { authMode: 'api-key' })).status).toBe(400);
+    });
+
+    it('starts the Harness that the client asks for', async () => {
+      const second = { ...fakeHarnesses().get('fake')!, id: 'second' };
+      const { baseUrl } = await startDaemon({ harnesses: () => new Map([...fakeHarnesses(), ['second', second]]) });
+      expect((await createSession(baseUrl)).harness).toBe('fake');
+      expect((await createSession(baseUrl, { harness: 'second' })).harness).toBe('second');
+      for (const harness of ['missing', '', 5, null]) {
+        expect((await postJson(`${baseUrl}/api/sessions`, { harness })).status).toBe(400);
+      }
+      expect(await listSessions(baseUrl)).toHaveLength(2);
+    });
+
+    it('returns 502 with the install command when the adapter is missing', async () => {
+      const { baseUrl, bin, worktreeRoot } = await startClaudeDaemon();
+      const { execPath } = process;
+      try {
+        fs.rmSync(path.join(bin, 'claude-agent-acp'));
+        vi.stubEnv('PATH', bin);
+        process.execPath = path.join(bin, 'node');
+        const res = await postJson(`${baseUrl}/api/sessions`, {});
+        expect(res.status).toBe(502);
+        expect(await errorOf(res)).toContain('npm install -g @agentclientprotocol/claude-agent-acp@');
+        expect(fs.readdirSync(worktreeRoot)).toEqual([]);
+      } finally {
+        process.execPath = execPath;
+      }
+    });
+
+    it('applies a new auth mode to the next create and resume, without a restart', async () => {
+      vi.stubEnv('ANTHROPIC_API_KEY', 'sk-secret');
+      vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'oauth-secret');
+      const { baseUrl, wsUrl } = await startClaudeDaemon();
+      const { events } = await openWs(wsUrl);
+      const envOf = async (sessionId: string) => {
+        events.length = 0;
+        await runPrompt(baseUrl, sessionId, 'env');
+        await vi.waitFor(() => expect(outputOf(events)).not.toBe(''));
+        return JSON.parse(outputOf(events));
+      };
+      const subscription = { apiKey: false, oauthToken: true, hidesClaudeAuth: false };
+      const apiKey = { apiKey: true, oauthToken: false, hidesClaudeAuth: true };
+
+      const first = await createSession(baseUrl);
+      expect(await envOf(first.id)).toEqual(subscription);
+
+      await putHarness(baseUrl, 'claude-code', { authMode: 'api-key' });
+      expect(await envOf((await createSession(baseUrl)).id)).toEqual(apiKey);
+      // The Harness that already runs keeps its credential.
+      expect(await envOf(first.id)).toEqual(subscription);
+
+      await postJson(`${baseUrl}/api/sessions/${first.id}/prompt`, { text: 'crash' });
+      await vi.waitFor(async () => expect((await listSessions(baseUrl))[0].status).toBe('errored'));
+      expect((await postJson(`${baseUrl}/api/sessions/${first.id}/resume`, {})).status).toBe(200);
+      expect(await envOf(first.id)).toEqual(apiKey);
+    });
+
+    it('warns at the start and at each prompt when Claude is signed out, without the account', async () => {
+      const logs = (['log', 'warn', 'error'] as const).map((level) => vi.spyOn(console, level));
+      const { baseUrl, wsUrl } = await startClaudeDaemon('--signed-out');
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      expect(session.status).toBe('idle');
+      await vi.waitFor(() => expect(errorsOf(events)).toEqual([expect.stringContaining(SIGN_IN)]));
+
+      await runPrompt(baseUrl, session.id, 'hello');
+      await vi.waitFor(() => expect(errorsOf(events)).toHaveLength(2));
+      expect(errorsOf(events)[1]).toBe(errorsOf(events)[0]);
+      expect(JSON.stringify([events, logs.map(({ mock }) => mock.calls)])).not.toContain(EMAIL);
+      for (const log of logs) log.mockRestore();
+    });
+
+    it('explains API-key mode when there is no key', async () => {
+      const { baseUrl } = await startClaudeDaemon('--signed-out');
+      await putHarness(baseUrl, 'claude-code', { authMode: 'api-key' });
+      const res = await postJson(`${baseUrl}/api/sessions`, {});
+      expect(res.status).toBe(502);
+      expect(await errorOf(res)).toContain('requires ANTHROPIC_API_KEY');
+      expect(await listSessions(baseUrl)).toEqual([]);
+    });
+
+    it('does not mention the sign-in for other errors', async () => {
+      const { baseUrl, wsUrl } = await startClaudeDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      await runPrompt(baseUrl, session.id, 'write notes.txt hi');
+      await vi.waitFor(() => expect(errorsOf(events)).toHaveLength(1));
+      expect(errorsOf(events)[0]).toContain('Cannot write notes.txt in plan mode');
+      expect(errorsOf(events)[0]).not.toContain('signed in');
+    });
+
+    it('says what a rejection of EnterPlanMode does', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl, { skipPlan: true });
+      const checkpoint = await runToCheckpoint(baseUrl, session.id, 'enter-plan');
+      expect(checkpoint).toMatchObject({
+        kind: 'permission',
+        title: 'Enter plan mode (reject to start implementing now)',
+      });
+      await resolve(baseUrl, session.id, { checkpointId: checkpoint.id, decision: 'reject' });
+      await waitForIdle(events);
+      expect(outputOf(events)).toBe('Permission: no');
+    });
+  });
+
   describe('daemon shutdown', () => {
     it('writes nothing more when a turn ends because of it', async () => {
       const { baseUrl, sessionManager, store } = await startDaemon();
@@ -1355,11 +1527,7 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
 
     it('removes a worktree whose creation was still in progress', async () => {
       const { sessionManager, repo, worktreeRoot } = await startDaemon();
-      const created = sessionManager.createSession({
-        harness: 'fake',
-        repoPath: repo,
-        spawn: defaultHarness.spawn,
-      });
+      const created = sessionManager.createSession({ harness: 'fake', repoPath: repo });
       await Promise.all([
         expect(created).rejects.toThrow('Daemon is shutting down'),
         sessionManager.closeAll(),

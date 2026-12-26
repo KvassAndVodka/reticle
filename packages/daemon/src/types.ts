@@ -149,10 +149,28 @@ export type DaemonEvent =
   | { type: 'session:error'; sessionId: string; message: string }
   | { type: 'session:closed'; sessionId: string };
 
+/** `subscription`: the user's own `claude` sign-in. `api-key`: any other credential, billed per token. */
+export type ClaudeAuthMode = 'subscription' | 'api-key';
+
+export interface HarnessInfo {
+  id: string;
+  name: string;
+  /** Installed on this computer. */
+  available: boolean;
+  /** The command that installs it. Set only when it is not available. */
+  installHint?: string;
+  /** Unset for a Harness without auth modes. Never holds a credential. */
+  auth?: { mode: ClaudeAuthMode; hasApiKeyEnv: boolean };
+}
+
 export interface HarnessSpawnConfig {
   command: string;
   args?: string[];
   env?: Record<string, string>;
+  /** Variables that the Harness must not inherit from the daemon. */
+  unsetEnv?: string[];
+  /** What the user must do when the Harness says that it is not signed in. */
+  authHelp?: string;
   /** Working directory of the Harness process. Defaults to the daemon's own. */
   cwd?: string;
 }

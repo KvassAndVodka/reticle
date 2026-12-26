@@ -7,6 +7,7 @@ import {
   methods,
   ndJsonStream,
   PROTOCOL_VERSION,
+  RequestError,
   type ClientConnection,
   type LoadSessionResponse,
   type McpCapabilities,
@@ -49,6 +50,8 @@ export interface AcpClientOptions {
   loadTimeoutMs?: number;
 }
 
+export type AuthStatus = 'authenticated' | 'unauthenticated' | 'unknown';
+
 export interface OpenedSession {
   modes?: SessionModeState;
   /** Names of the MCP servers left out, because the Harness does not support their transport. */
@@ -58,6 +61,10 @@ export interface OpenedSession {
 const STDERR_TAIL_CHARS = 2048;
 const EXIT_DETAILS_GRACE_MS = 250;
 const SIGKILL_AFTER_MS = 2000;
+/** Short, because it holds up a new Session and only leads to a warning. */
+const AUTH_STATUS_TIMEOUT_MS = 3000;
+/** ACP's JSON-RPC error code for "Authentication required". */
+const AUTH_REQUIRED = -32000;
 const CANCELLED: RequestPermissionResponse = { outcome: { outcome: 'cancelled' } };
 
 function planOf({ toolCall }: RequestPermissionRequest): string | undefined {
@@ -65,14 +72,21 @@ function planOf({ toolCall }: RequestPermissionRequest): string | undefined {
   const text = (toolCall.content ?? [])
     .flatMap((item) => (item.type === 'content' && item.content.type === 'text' ? [item.content.text] : []))
     .join('\n\n');
-  return text.trim() ? text : undefined;
+  if (text.trim()) return text;
+  const plan = (toolCall.rawInput as { plan?: unknown } | null | undefined)?.plan;
+  return typeof plan === 'string' && plan.trim() ? plan : undefined;
 }
 
 function describePermission(request: RequestPermissionRequest): PermissionRequest {
-  const { title, kind, rawInput, locations } = request.toolCall;
+  const { name, title, kind, rawInput, locations } = request.toolCall;
+  const plan = planOf(request);
+  const entersPlanMode = plan === undefined && (name === 'EnterPlanMode' || title === 'EnterPlanMode');
   return {
-    title: title ?? kind ?? 'unknown action',
-    plan: planOf(request),
+    // A rejection does not stop Claude: it then starts to implement without a Plan.
+    title: entersPlanMode
+      ? 'Enter plan mode (reject to start implementing now)'
+      : (title ?? kind ?? 'unknown action'),
+    plan,
     toolKind: kind ?? undefined,
     rawInput: rawInput ?? undefined,
     locations: locations?.length ? locations.map(({ path }) => path) : undefined,
@@ -158,6 +172,24 @@ export class AcpClient {
     } catch (err) {
       await this.close();
       throw err;
+    }
+  }
+
+  /**
+   * Ask whether the user is signed in. `unknown` when the Harness cannot tell. Reads only `state`:
+   * the answer can also hold an email address, which must not reach a log or the UI.
+   */
+  async checkAuthStatus(): Promise<AuthStatus> {
+    try {
+      const { state } = await this.withTimeout(
+        this.requireConnection().agent.request(methods.agent.auth.status, {}),
+        'report its sign-in',
+        AUTH_STATUS_TIMEOUT_MS,
+      );
+      return state === 'authenticated' || state === 'unauthenticated' ? state : 'unknown';
+    } catch (err) {
+      if (this.isClosed) throw err;
+      return 'unknown';
     }
   }
 
@@ -257,7 +289,9 @@ export class AcpClient {
 
   private connect(): ClientConnection {
     const env: NodeJS.ProcessEnv = { ...process.env, ...this.config.env };
-    delete env.RETICLE_TOKEN;
+    for (const key of ['RETICLE_TOKEN', 'RETICLE_EXIT_ON_STDIN_CLOSE', ...(this.config.unsetEnv ?? [])]) {
+      delete env[key];
+    }
 
     const child = spawn(this.config.command, this.config.args ?? [], {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -379,12 +413,19 @@ export class AcpClient {
     }
   }
 
-  /** Replace the SDK's bare "connection closed" rejection with the exit code and stderr. */
+  /**
+   * Replace the SDK's bare "connection closed" rejection with the exit code and stderr, and
+   * "Authentication required" with what to do about it.
+   */
   private async withDiagnostics<T>(request: Promise<T>): Promise<T> {
     try {
       return await request;
     } catch (err) {
       if (this.isClosed && this.disconnected) throw await this.disconnected;
+      // Without the original error, because its data can name the account.
+      if (this.config.authHelp && err instanceof RequestError && err.code === AUTH_REQUIRED) {
+        throw new Error(this.config.authHelp);
+      }
       throw err;
     }
   }
