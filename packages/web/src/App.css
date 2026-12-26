@@ -526,6 +526,12 @@ main > header button,
   overflow-wrap: anywhere;
 }
 
+/* Above the Approve button, which is at the end of the form. */
+.turn-ended {
+  font-size: 0.9rem;
+  text-align: right;
+}
+
 /* The Plan is what the user reads now; it gets most of the height. */
 .plan {
   flex: 4;
@@ -775,6 +781,11 @@ main > header button,
   .sidebar {
     border-right: 0;
     border-bottom: 1px solid var(--line);
+  }
+
+  /* The buttons wrap to the left here. */
+  .turn-ended {
+    text-align: left;
   }
 
   nav {

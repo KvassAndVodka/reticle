@@ -1401,6 +1401,26 @@ describe('Reticle App against a stubbed HTTP + WebSocket daemon', () => {
       expect(promptInput()).toHaveFocus();
     });
 
+    it('says that the user must start the work after a Plan that ended its turn, without a prefilled prompt', async () => {
+      const notice = 'The Harness has ended its turn. After you approve, send a prompt to start the work.';
+      const user = await renderWith(waitingAt('# Plan'));
+      expect(screen.queryByText(notice)).toBeNull();
+      expect(approveButton()).not.toHaveAccessibleDescription(notice);
+
+      const checkpoint: Checkpoint = { id: 'cp-2', kind: 'plan', plan: '# Plan', turnEnded: true };
+      emit({ type: 'session:status', session: { ...waitingAt('# Plan'), checkpoint } });
+      expect(screen.getByText(notice)).toBeInTheDocument();
+      expect(approveButton()).toHaveAccessibleDescription(notice);
+      expect(feedbackInput()).toHaveValue('');
+
+      await user.click(approveButton());
+      emitStatus('idle');
+      expect(screen.queryByText(notice)).toBeNull();
+      expect(promptInput()).toHaveFocus();
+      expect(promptInput()).toHaveValue('');
+      expect(fetchStub.mock.calls.filter(([url]) => /\/(prompt|interject)$/.test(url))).toEqual([]);
+    });
+
     it('approves with Alt+A, only at a Checkpoint', async () => {
       const user = await renderWith(one);
       await user.keyboard('{Alt>}a{/Alt}');

@@ -101,11 +101,20 @@ interface TrackedSession {
   nextPrompt?: NextPrompt;
   /** Runs while `info.interrupting` is set. */
   cancelTimer?: NodeJS.Timeout;
+  /** `session/prompt` is in flight. False at a `turnEnded` Checkpoint and during a mode change. */
+  turnRunning?: boolean;
+  /** The last Plan of this turn that did not block it. The user decides it when the turn ends. */
+  proposedPlan?: string;
+  /** This turn asked for feedback on a Plan, but never sent its text. */
+  missingPlanContent?: boolean;
 }
 
 function toError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err));
 }
+
+const MISSING_PLAN =
+  'The Harness asked for feedback on a Plan, but did not send its text. Ask it to show the full Plan.';
 
 const unsupportedMcpServer = (name: string) =>
   `MCP server "${name}" is skipped: the Harness does not support its transport.`;
@@ -125,6 +134,8 @@ function activeStatus({ planMode }: SessionInfo): SessionStatus {
  * - `idle` -> `planning` (in plan mode) or `running`, and back when the turn ends
  * - `planning` or `running` -> `waiting` when a Plan or a permission request arrives
  * - `waiting` -> `planning` or `running` when no request is left to decide, or on an interrupt
+ * - A Plan that did not block its turn becomes a Checkpoint when the turn ends. Its approval leads
+ *   to `idle`, because the Harness does not go on by itself.
  * - any -> `errored`
  * - `disconnected` (after a daemon restart) or `errored` -> `initializing` when the user resumes
  */
@@ -348,7 +359,8 @@ export class SessionManager {
     if (session.closing) throw new SessionStateError('resolve a Checkpoint', 'closing');
     const [head] = pending;
     if (!head) throw new SessionStateError('resolve a Checkpoint', info.status);
-    const { id, kind } = head.checkpoint;
+    const { checkpoint } = head;
+    const { id, kind } = checkpoint;
     if (id !== resolution.checkpointId) {
       throw new SessionStateError('resolve an outdated Checkpoint', info.status);
     }
@@ -359,7 +371,10 @@ export class SessionManager {
     // Before the Harness gets the answer: what it does next must have a decision on record.
     this.store.decideCheckpoint(id, DECISIONS[resolution.decision]);
     pending.shift();
-    if (kind === 'plan' && resolution.decision === 'approve') info.planMode = false;
+    // After an ended turn, the Harness stays in plan mode until runTurns() switches it.
+    if (checkpoint.kind === 'plan' && !checkpoint.turnEnded && resolution.decision === 'approve') {
+      info.planMode = false;
+    }
     if (resolution.decision === 'revise') {
       session.nextPrompt = { text: resolution.feedback, revisesPlan: true };
     }
@@ -398,8 +413,8 @@ export class SessionManager {
       this.cancelTimeoutMs,
     );
     // Before the answers below, so that the Harness does not go on when it gets them.
-    // onClose reports a lost connection.
-    client.cancel(info.acpSessionId).catch(() => {});
+    // Without a running turn, it could stop the next prompt instead. onClose reports a lost connection.
+    if (session.turnRunning) client.cancel(info.acpSessionId).catch(() => {});
     this.expirePending(session, 'cancelled');
     this.setStatus(session, activeStatus(info));
   }
@@ -534,6 +549,10 @@ export class SessionManager {
     const { client, info } = session;
     client.onUpdate((text) => this.emit({ type: 'session:chunk', sessionId: info.id, text }));
     client.onModeChange((modeId) => this.setPlanMode(session, modeId === 'plan'));
+    client.onPlan(({ plan }) => {
+      if (plan !== undefined) session.proposedPlan = plan;
+      session.missingPlanContent = session.proposedPlan === undefined;
+    });
     client.onPermissionRequest((request, signal) => this.handlePermission(session, request, signal));
   }
 
@@ -577,7 +596,21 @@ export class SessionManager {
         // An interrupt during the mode change stops this prompt too.
         if (!info.interrupting) {
           if (info.status !== activeStatus(info)) this.setStatus(session, activeStatus(info));
+          session.proposedPlan = undefined;
+          session.missingPlanContent = false;
+          session.turnRunning = true;
           await client.prompt(acpSessionId, next.text);
+          session.turnRunning = false;
+        }
+        if (!info.interrupting && !session.nextPrompt) {
+          if (session.proposedPlan !== undefined) {
+            const decision = await this.holdPlan(session, session.proposedPlan);
+            if (session.closing || session.client !== client || client.isClosed) return;
+            // No prompt follows: only the user starts the work.
+            if (decision === 'allow_once') await client.setMode(acpSessionId, 'default');
+          } else if (session.missingPlanContent) {
+            this.warn(session, [MISSING_PLAN]);
+          }
         }
       } catch (err) {
         // A client reports its end late. By then, the user can have resumed with another one.
@@ -596,11 +629,24 @@ export class SessionManager {
     this.setStatus(session, 'idle');
   }
 
-  /** End the interrupt, if there is one, and take the queued prompt. */
+  /** Wait for the decision on a Plan whose turn has ended. The Harness itself waits for nothing. */
+  private holdPlan(session: TrackedSession, plan: string): Promise<PermissionDecision> {
+    // Requests that the ended turn left behind would come before the Plan.
+    this.expirePending(session, 'reject_once');
+    const checkpoint: Checkpoint = { id: randomUUID(), kind: 'plan', plan, turnEnded: true };
+    this.store.insertCheckpoint(session.info.id, checkpoint);
+    return new Promise((decide) => {
+      session.pending.push({ checkpoint, decide });
+      this.showNextCheckpoint(session);
+    });
+  }
+
+  /** End the turn and its interrupt, if there is one, and take the queued prompt. */
   private takeNextPrompt(session: TrackedSession): NextPrompt | undefined {
     const { nextPrompt } = session;
     clearTimeout(session.cancelTimer);
     delete session.info.interrupting;
+    session.turnRunning = false;
     session.nextPrompt = undefined;
     return nextPrompt;
   }
@@ -611,11 +657,11 @@ export class SessionManager {
     { title, plan, toolKind, rawInput, locations, canApprove }: PermissionRequest,
     signal: AbortSignal,
   ): PermissionDecision | Promise<PermissionDecision> {
-    const { info, closing, pending, nextPrompt } = session;
+    const { info, closing, pending, nextPrompt, turnRunning } = session;
     if (info.interrupting || this.closed) return 'cancelled';
     // With feedback still to deliver, another Plan is already outdated.
     if (closing || (plan !== undefined && nextPrompt)) return 'reject_once';
-    if (!canApprove || !['planning', 'running', 'waiting'].includes(info.status)) {
+    if (!canApprove || !turnRunning) {
       const reason = canApprove ? 'outside a turn' : 'that cannot be approved once';
       this.emit({
         type: 'session:error',

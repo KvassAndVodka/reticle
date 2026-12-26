@@ -9,7 +9,13 @@ export type SessionStatus =
   | 'errored';
 
 export type Checkpoint =
-  | { id: string; kind: 'plan'; plan: string }
+  | {
+      id: string;
+      kind: 'plan';
+      plan: string;
+      /** The Harness does not wait for the decision: after an approval, the user must send a prompt. */
+      turnEnded?: true;
+    }
   | {
       id: string;
       kind: 'permission';

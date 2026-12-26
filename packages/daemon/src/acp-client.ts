@@ -21,6 +21,8 @@ import type { HarnessSpawnConfig } from './types.ts';
 export type AcpUpdateListener = (text: string) => void;
 export type AcpCloseListener = (error?: Error) => void;
 export type AcpModeListener = (modeId: string) => void;
+/** `missingContent`: the Harness asks for feedback on a Plan, but did not send its text. */
+export type AcpPlanListener = (event: { plan?: string; missingContent?: boolean }) => void;
 
 export interface PermissionRequest {
   title: string;
@@ -77,6 +79,17 @@ function planOf({ toolCall }: RequestPermissionRequest): string | undefined {
   return typeof plan === 'string' && plan.trim() ? plan : undefined;
 }
 
+/** The event for a Plan that agy writes as an artifact. It then ends its turn instead of asking. */
+function planEventOf(rawInput: unknown): Parameters<AcpPlanListener>[0] | undefined {
+  const input = rawInput as
+    | { Content?: unknown; ArtifactMetadata?: { RequestFeedback?: unknown } | null }
+    | null
+    | undefined;
+  if (input?.ArtifactMetadata?.RequestFeedback !== true) return;
+  const { Content: plan } = input;
+  return typeof plan === 'string' && plan.trim() ? { plan } : { missingContent: true };
+}
+
 function describePermission(request: RequestPermissionRequest): PermissionRequest {
   const { name, title, kind, rawInput, locations } = request.toolCall;
   const plan = planOf(request);
@@ -102,6 +115,7 @@ export class AcpClient {
   private readonly updateListeners = new Set<AcpUpdateListener>();
   private readonly closeListeners = new Set<AcpCloseListener>();
   private readonly modeListeners = new Set<AcpModeListener>();
+  private readonly planListeners = new Set<AcpPlanListener>();
   private permissionHandler?: PermissionHandler;
   private child?: ChildProcess;
   private connection?: ClientConnection;
@@ -113,7 +127,7 @@ export class AcpClient {
   private stderrTail = '';
   private canLoadSession = false;
   private mcpCapabilities: McpCapabilities = {};
-  /** While `session/load` is in flight, mode updates are history, not the current mode. */
+  /** While `session/load` is in flight, mode updates and Plans are history, not news. */
   private isLoading = false;
 
   constructor(config: HarnessSpawnConfig, options: AcpClientOptions = {}) {
@@ -265,6 +279,14 @@ export class AcpClient {
     };
   }
 
+  /** Register a listener for Plans that do not block the turn. Never called for replayed ones. */
+  onPlan(listener: AcpPlanListener): () => void {
+    this.planListeners.add(listener);
+    return () => {
+      this.planListeners.delete(listener);
+    };
+  }
+
   /**
    * Set the one handler that decides permission requests. The Harness waits until it settles.
    * Without a handler, or when the connection goes away first, the request is cancelled.
@@ -317,6 +339,13 @@ export class AcpClient {
       .onNotification(methods.client.session.update, ({ params: { update } }) => {
         if (update.sessionUpdate === 'current_mode_update' && !this.isLoading) {
           this.notifyMode(update.currentModeId);
+        }
+        if (
+          (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') &&
+          !this.isLoading
+        ) {
+          const event = planEventOf(update.rawInput);
+          if (event) for (const listener of this.planListeners) listener(event);
         }
         if (update.sessionUpdate !== 'agent_message_chunk' || update.content.type !== 'text') return;
         for (const listener of this.updateListeners) listener(update.content.text);

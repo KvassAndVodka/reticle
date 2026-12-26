@@ -646,6 +646,171 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
     });
   });
 
+  // agy ends its turn after it writes a Plan, so no request waits in the Harness.
+  describe('Plans that end the turn', () => {
+    /** Stop at the Plan of `agy-plan`, and watch what the Harness gets from then on. */
+    async function holdPlan(prompt = 'agy-plan') {
+      const daemon = await startDaemon();
+      const { baseUrl, wsUrl, sessionManager } = daemon;
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      const checkpoint = await runToCheckpoint(baseUrl, session.id, prompt);
+      const { client } = sessionManager['sessions'].get(session.id)!;
+      return {
+        ...daemon,
+        events,
+        session,
+        checkpoint,
+        prompt: vi.spyOn(client, 'prompt'),
+        setMode: vi.spyOn(client, 'setMode'),
+        cancel: vi.spyOn(client, 'cancel'),
+        decide: (body: object) => resolve(baseUrl, session.id, { checkpointId: checkpoint.id, ...body }),
+        interject: (body: object) => postJson(`${baseUrl}/api/sessions/${session.id}/interject`, body),
+        decisions: () => sessionManager.getHistory(session.id).map(({ decision }) => decision),
+      };
+    }
+
+    it('waits when the turn ends, and goes idle after the approval without a prompt', async () => {
+      const held = await holdPlan();
+      const { baseUrl, events, session, checkpoint } = held;
+      expect(checkpoint).toEqual({ id: expect.any(String), kind: 'plan', plan: '# agy Plan', turnEnded: true });
+      expect(outputOf(events)).toBe('Please review the Plan.');
+      expect(held.decisions()).toEqual([undefined]);
+
+      let planModeDuringSwitch: boolean | undefined;
+      const { client } = held.sessionManager['sessions'].get(session.id)!;
+      const setMode = client.setMode.bind(client);
+      held.setMode.mockImplementationOnce(async (...args) => {
+        planModeDuringSwitch = held.sessionManager.listSessions()[0].planMode;
+        held.setMode.mockRestore();
+        await setMode(...args);
+      });
+      const switches = held.setMode.mock.calls;
+      expect((await held.decide({ decision: 'approve' })).status).toBe(202);
+      await waitForIdle(events);
+      expect(switches).toEqual([[session.acpSessionId, 'default']]);
+      expect(planModeDuringSwitch).toBe(true);
+      expect(held.prompt).not.toHaveBeenCalled();
+      expect(held.decisions()).toEqual(['approved']);
+      expect(errorsOf(events)).toEqual([]);
+      const [after] = await listSessions(baseUrl);
+      expect(after.planMode).toBe(false);
+      expect(after).not.toHaveProperty('checkpoint');
+
+      // The Harness itself left plan mode too, and the old Plan does not come back.
+      await runPrompt(baseUrl, session.id, 'write notes.txt hi');
+      expect(fs.existsSync(path.join(session.worktreePath, 'notes.txt'))).toBe(true);
+      expect(held.decisions()).toEqual(['approved']);
+    });
+
+    it('stays in plan mode when the Harness does not leave it', async () => {
+      const held = await holdPlan();
+      held.setMode.mockRejectedValueOnce(new Error('no mode change'));
+      await held.decide({ decision: 'approve' });
+      await waitForIdle(held.events);
+      expect(errorsOf(held.events)).toEqual(['no mode change']);
+      expect((await listSessions(held.baseUrl))[0].planMode).toBe(true);
+      expect(held.prompt).not.toHaveBeenCalled();
+    });
+
+    it('sends feedback verbatim in plan mode, and stops at the revised Plan', async () => {
+      const held = await holdPlan();
+      const { baseUrl, session, checkpoint, events } = held;
+      await held.decide({ decision: 'revise', feedback: 'agy-plan-update' });
+      const second = await waitForCheckpoint(baseUrl, session.id, checkpoint.id);
+      expect(second).toMatchObject({ plan: '# Partial, now full', turnEnded: true });
+      expect(held.decisions()).toEqual(['revised', undefined]);
+
+      const feedback = '  Use *two* files\n ';
+      await resolve(baseUrl, session.id, { checkpointId: second.id, decision: 'revise', feedback });
+      await waitForIdle(events);
+      expect(held.prompt.mock.calls).toEqual([
+        [session.acpSessionId, 'agy-plan-update'],
+        [session.acpSessionId, feedback],
+      ]);
+      expect(outputOf(events)).toBe(`Please review the Plan.Echo: ${feedback}`);
+      expect(held.setMode).not.toHaveBeenCalled();
+      expect((await listSessions(baseUrl))[0].planMode).toBe(true);
+      expect(held.decisions()).toEqual(['revised', 'revised']);
+    });
+
+    it.each([
+      ['an interrupt', undefined],
+      ['a text Interjection', '  what about *tests*?\n'],
+    ])('expires the Plan on %s, without session/cancel', async (_, text) => {
+      const held = await holdPlan();
+      expect((await held.interject({ text })).status).toBe(202);
+      await waitForIdle(held.events);
+      expect(held.prompt.mock.calls).toEqual(text === undefined ? [] : [[held.session.acpSessionId, text]]);
+      expect(held.cancel).not.toHaveBeenCalled();
+      expect(held.setMode).not.toHaveBeenCalled();
+      expect(held.decisions()).toEqual(['expired']);
+      expect(errorsOf(held.events)).toEqual([]);
+      const [after] = await listSessions(held.baseUrl);
+      expect(after.planMode).toBe(true);
+      expect(after).not.toHaveProperty('checkpoint');
+      expect(after).not.toHaveProperty('interrupting');
+      expect((await held.decide({ decision: 'approve' })).status).toBe(409);
+    });
+
+    it('sends no session/cancel for an Interjection during the mode change', async () => {
+      const held = await holdPlan();
+      held.setMode.mockImplementationOnce(async () => held.sessionManager.interject(held.session.id, 'go'));
+      await held.decide({ decision: 'approve' });
+      await waitForIdle(held.events);
+      expect(held.cancel).not.toHaveBeenCalled();
+      expect(held.prompt.mock.calls).toEqual([[held.session.acpSessionId, 'go']]);
+    });
+
+    it('rejects a permission request that arrives while the Plan waits', async () => {
+      const held = await holdPlan('agy-plan-background');
+      await vi.waitFor(() => expect(outputOf(held.events)).toContain('Permission: no'));
+      expect(errorsOf(held.events)).toEqual([expect.stringContaining('outside a turn: too late')]);
+      expect((await listSessions(held.baseUrl))[0].checkpoint).toEqual(held.checkpoint);
+    });
+
+    it('asks for the full Plan when the Harness sends none', async () => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      await runPrompt(baseUrl, session.id, 'agy-plan-missing');
+      expect(errorsOf(events)).toEqual([expect.stringContaining('Ask it to show the full Plan')]);
+      expect(statusesOf(events)).toEqual(['initializing', 'idle', 'planning', 'idle']);
+
+      // Only for the turn that asked.
+      await runPrompt(baseUrl, session.id, 'hello');
+      expect(errorsOf(events)).toHaveLength(1);
+    });
+
+    it('expires the Plan when the Harness dies, and does not bring it back with the replay', async () => {
+      const held = await holdPlan();
+      const { baseUrl, session, sessionManager } = held;
+      sessionManager['sessions'].get(session.id)!.client['child']!.kill('SIGKILL');
+      await vi.waitFor(async () => expect((await listSessions(baseUrl))[0].status).toBe('errored'));
+      expect(held.decisions()).toEqual(['expired']);
+
+      expect((await postJson(`${baseUrl}/api/sessions/${session.id}/resume`, {})).status).toBe(200);
+      const tracked = sessionManager['sessions'].get(session.id)!;
+      expect(tracked.info).toMatchObject({ status: 'idle', planMode: true });
+      expect(tracked.info).not.toHaveProperty('checkpoint');
+      await runPrompt(baseUrl, session.id, 'hello');
+      expect(held.decisions()).toEqual(['expired']);
+    });
+
+    it.each([
+      ['approve', 'allow'],
+      ['reject', 'deny'],
+    ])('answers %s with the option id "%s"', async (decision, answer) => {
+      const { baseUrl, wsUrl } = await startDaemon();
+      const { events } = await openWs(wsUrl);
+      const session = await createSession(baseUrl);
+      const { id: checkpointId } = await runToCheckpoint(baseUrl, session.id, 'agy-permission');
+      await resolve(baseUrl, session.id, { checkpointId, decision });
+      await waitForIdle(events);
+      expect(outputOf(events)).toBe(`Permission: ${answer}`);
+    });
+  });
+
   describe('permission Checkpoints', () => {
     it.each([
       ['approve', 'once', { skipPlan: true }, 'running'],
@@ -1356,6 +1521,8 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
       );
       vi.stubEnv('PATH', `${bin}${path.delimiter}${process.env.PATH}`);
       vi.stubEnv('FAKE_HARNESS_DIR', createTempDir());
+      // The real one can have Harnesses in ~/.local/bin.
+      vi.stubEnv('HOME', createTempDir());
       return { ...(await startDaemon({ harnesses: createHarnessRegistry })), bin };
     }
 
@@ -1372,20 +1539,24 @@ describe('Reticle daemon HTTP + WebSocket seam', () => {
       const { baseUrl, store } = await startClaudeDaemon();
       const claude = { id: 'claude-code', name: 'Claude Code', available: true };
       const auth = { mode: 'subscription', hasApiKeyEnv: true };
-      expect(await listHarnesses(baseUrl)).toEqual([{ ...claude, auth }]);
+      // By id: agy can be on the PATH of this computer.
+      const listedClaude = async () => (await listHarnesses(baseUrl)).find(({ id }) => id === 'claude-code');
+      expect((await listHarnesses(baseUrl)).map(({ id }) => id)).toEqual(['claude-code', 'agy']);
+      expect(await listedClaude()).toEqual({ ...claude, auth });
 
       for (const body of [{}, { authMode: 'other' }, { authMode: null }, { authMode: ['api-key'] }]) {
         expect((await putHarness(baseUrl, 'claude-code', body)).status).toBe(400);
       }
       expect((await putHarness(baseUrl, 'missing', { authMode: 'api-key' })).status).toBe(404);
-      expect(await listHarnesses(baseUrl)).toEqual([{ ...claude, auth }]);
+      expect((await putHarness(baseUrl, 'agy', { authMode: 'api-key' })).status).toBe(400);
+      expect(await listedClaude()).toEqual({ ...claude, auth });
 
       const setSetting = vi.spyOn(store, 'setSetting');
       const res = await putHarness(baseUrl, 'claude-code', { authMode: 'api-key' });
       expect(res.status).toBe(200);
       const changed = { ...claude, auth: { ...auth, mode: 'api-key' } };
       expect(await res.json()).toEqual({ harness: changed });
-      expect(await listHarnesses(baseUrl)).toEqual([changed]);
+      expect(await listedClaude()).toEqual(changed);
       expect(setSetting.mock.calls).toEqual([['claudeAuthMode', 'api-key']]);
     });
 

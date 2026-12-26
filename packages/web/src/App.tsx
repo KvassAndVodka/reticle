@@ -286,6 +286,8 @@ export function App({ client }: AppProps) {
   const focused = envOpen ? undefined : sessions.find(({ info }) => info.id === focusedId);
   const checkpoint = focused?.info.checkpoint;
   const checkpointId = checkpoint?.id;
+  /** Nothing goes on by itself after this Plan is approved. */
+  const turnEnded = checkpoint?.kind === 'plan' && checkpoint.turnEnded;
   const undecided = checkpointId !== undefined && checkpointId !== focused?.decidedId;
   /** The Checkpoint that has been on screen for `APPROVE_GUARD_MS`. */
   const [readableId, setReadableId] = useState<string>();
@@ -787,6 +789,11 @@ export function App({ client }: AppProps) {
                 )}
               </div>
             )}
+            {turnEnded && (
+              <p id="turn-ended" className="turn-ended">
+                The Harness has ended its turn. After you approve, send a prompt to start the work.
+              </p>
+            )}
             {/* Not keyed by Session: the input keeps DOM focus when the user switches. */}
             <form className="prompt" onSubmit={handleSubmitPrompt}>
               <input
@@ -845,6 +852,7 @@ export function App({ client }: AppProps) {
                 <button
                   type="button"
                   className="primary"
+                  aria-describedby={turnEnded ? 'turn-ended' : undefined}
                   aria-keyshortcuts="Alt+A"
                   title="Alt+A"
                   disabled={!canApprove}

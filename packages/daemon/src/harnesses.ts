@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { SessionStore } from './store.ts';
 import type { ClaudeAuthMode, HarnessInfo, HarnessSpawnConfig } from './types.ts';
@@ -25,6 +26,8 @@ const SUBSCRIPTION_HELP =
 const API_KEY_HELP =
   'Claude Code API-key mode requires ANTHROPIC_API_KEY (or another non-subscription credential). ' +
   'Set ANTHROPIC_API_KEY in the daemon environment or switch back to Subscription mode.';
+const AGY_INSTALL = 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+const AGY_HELP = 'agy is not signed in. Run `agy` in a terminal, sign in, then send your prompt again.';
 
 /** Where `npm install -g` puts commands for the Node that runs the daemon. fnm can leave it off PATH. */
 const nodeBinDir = () => path.dirname(process.execPath);
@@ -40,7 +43,12 @@ function isExecutable(file: string): boolean {
 
 function findExecutable(name: string): string | undefined {
   return (
-    [...(process.env.PATH ?? '').split(path.delimiter), nodeBinDir()]
+    [
+      ...(process.env.PATH ?? '').split(path.delimiter),
+      nodeBinDir(),
+      // Where agy's installer puts it. A daemon that the desktop starts can lack this PATH entry.
+      path.join(os.homedir(), '.local', 'bin'),
+    ]
       // A relative entry could point into a repository.
       .filter((dir) => path.isAbsolute(dir))
       .map((dir) => path.join(dir, name))
@@ -79,8 +87,24 @@ function createClaudeCode(store: Pick<SessionStore, 'getSetting' | 'setSetting'>
   };
 }
 
+/** agy speaks ACP itself, and keeps its own sign-in. */
+function createAgy(): Harness {
+  const findAgy = () => findExecutable('agy');
+  return {
+    id: 'agy',
+    name: 'agy',
+    installHint: AGY_INSTALL,
+    isAvailable: () => findAgy() !== undefined,
+    spawn() {
+      const command = findAgy();
+      if (!command) throw new Error(`agy is not installed. Run: ${AGY_INSTALL}`);
+      return { command, args: ['acp'], authHelp: AGY_HELP };
+    },
+  };
+}
+
 export function createHarnessRegistry(store: Pick<SessionStore, 'getSetting' | 'setSetting'>): HarnessRegistry {
-  return new Map([createClaudeCode(store)].map((harness) => [harness.id, harness]));
+  return new Map([createClaudeCode(store), createAgy()].map((harness) => [harness.id, harness]));
 }
 
 export function describeHarness(harness: Harness): HarnessInfo {

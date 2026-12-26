@@ -3,6 +3,7 @@ import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { AcpClient, type PermissionRequest } from '../src/acp-client.ts';
 import type { HarnessSpawnConfig } from '../src/types.ts';
+import { createTempDir } from './git-repo.ts';
 
 const nodeScript = (script: string) => ({ command: 'node', args: ['-e', script] });
 const fakeHarness = fileURLToPath(new URL('fixtures/fake-acp-harness.mjs', import.meta.url));
@@ -106,6 +107,59 @@ it('replaces only "Authentication required" with the help of the Harness', async
 
   const withoutHelp = await startFake(['--signed-out', '--hide-claude-auth']);
   await expect(withoutHelp.newSession('/tmp')).rejects.toThrow('Authentication required');
+});
+
+it('reports a Plan only for a nested RequestFeedback, and says when its text is missing', async () => {
+  const feedback = { ArtifactMetadata: { RequestFeedback: true } };
+  const rawInputs = [
+    { Content: '# Top level', RequestFeedback: true },
+    { Content: '# No feedback', ArtifactMetadata: { RequestFeedback: false } },
+    { Content: '# Not a boolean', ArtifactMetadata: { RequestFeedback: 'true' } },
+    { Content: '# No metadata', ArtifactMetadata: null },
+    null,
+    { ...feedback, Content: ' \n' },
+    { ...feedback, Content: 5 },
+    feedback,
+    { ...feedback, Content: '  # Plan\n' },
+  ];
+  const client = new AcpClient(
+    nodeScript(`setInterval(() => {}, 1000);
+    const send = (message) => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }));
+    process.stdin.once('data', (line) => {
+      send({ id: JSON.parse(line).id, result: { protocolVersion: 1, agentCapabilities: {} } });
+      for (const rawInput of ${JSON.stringify(rawInputs)}) {
+        const update = { sessionUpdate: 'tool_call', toolCallId: 't', title: 'Write', rawInput };
+        send({ method: 'session/update', params: { sessionId: 's', update } });
+      }
+    })`),
+  );
+  onTestFinished(() => client.close());
+  const onPlan = vi.fn();
+  client.onPlan(onPlan);
+  await client.start();
+  const missing = [{ missingContent: true }];
+  await vi.waitFor(() => expect(onPlan.mock.calls).toEqual([missing, missing, missing, [{ plan: '  # Plan\n' }]]));
+});
+
+it('reports a Plan from tool_call_update too, but none that session/load replays', async () => {
+  const env = { FAKE_HARNESS_DIR: createTempDir() };
+  const first = await startFake([], { env });
+  const onPlan = vi.fn();
+  const unsubscribe = first.onPlan(onPlan);
+  const { sessionId } = await first.newSession('/tmp');
+  await first.prompt(sessionId, 'agy-plan-update');
+  expect(onPlan.mock.calls).toEqual([[{ plan: '# Par' }], [{ plan: '# Partial, now full' }]]);
+  unsubscribe();
+  await first.prompt(sessionId, 'agy-plan');
+  expect(onPlan).toHaveBeenCalledTimes(2);
+
+  const second = await startFake([], { env });
+  const onReplay = vi.fn();
+  second.onPlan(onReplay);
+  await second.loadSession(sessionId, '/tmp');
+  expect(onReplay).not.toHaveBeenCalled();
+  await second.prompt(sessionId, 'agy-plan');
+  expect(onReplay.mock.calls).toEqual([[{ plan: '# agy Plan' }]]);
 });
 
 it.each<[string, Partial<RequestPermissionRequest['toolCall']>, Partial<PermissionRequest>]>([

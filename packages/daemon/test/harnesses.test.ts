@@ -6,14 +6,17 @@ import { SessionStore } from '../src/store.ts';
 import { createTempDir } from './git-repo.ts';
 
 const { execPath } = process;
-/** On PATH, and where the daemon's Node is. Both start empty, so no test finds a real adapter. */
+/** On PATH, where the daemon's Node is, and the home folder. All start empty, so no test finds a real Harness. */
 let pathDir: string;
 let nodeDir: string;
+let homeDir: string;
 
 beforeEach(() => {
   pathDir = createTempDir();
   nodeDir = createTempDir();
+  homeDir = createTempDir();
   vi.stubEnv('PATH', pathDir);
+  vi.stubEnv('HOME', homeDir);
   process.execPath = path.join(nodeDir, 'node');
 });
 
@@ -22,8 +25,8 @@ afterEach(() => {
   process.execPath = execPath;
 });
 
-function install(dir: string, mode = 0o755): string {
-  const file = path.join(dir, 'claude-agent-acp');
+function install(dir: string, mode = 0o755, name = 'claude-agent-acp'): string {
+  const file = path.join(dir, name);
   fs.writeFileSync(file, '', { mode });
   return file;
 }
@@ -55,6 +58,28 @@ it('finds the adapter on PATH first, then next to Node, also when it is installe
   expect(describeHarness(claude)).toMatchObject({ available: true, installHint: undefined });
   // The adapter is a Node script.
   expect(claude.spawn().env).toEqual({ PATH: `${pathDir}${path.delimiter}${nodeDir}` });
+});
+
+it('lists agy after Claude Code, and finds it in ~/.local/bin when it is not on PATH', () => {
+  const { store } = openClaude();
+  const harnesses = createHarnessRegistry(store);
+  expect([...harnesses.keys()]).toEqual(['claude-code', 'agy']);
+  const agy = harnesses.get('agy')!;
+  const installHint = 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+  expect(describeHarness(agy)).toEqual({ id: 'agy', name: 'agy', available: false, installHint });
+  expect(() => agy.spawn()).toThrow(installHint);
+
+  const localBin = path.join(homeDir, '.local', 'bin');
+  fs.mkdirSync(localBin, { recursive: true });
+  const inHome = install(localBin, 0o755, 'agy');
+  expect(agy.spawn()).toEqual({
+    command: inHome,
+    args: ['acp'],
+    authHelp: 'agy is not signed in. Run `agy` in a terminal, sign in, then send your prompt again.',
+  });
+  expect(describeHarness(agy)).toEqual({ id: 'agy', name: 'agy', available: true });
+  const onPath = install(pathDir, 0o755, 'agy');
+  expect(agy.spawn().command).toBe(onPath);
 });
 
 it('ignores relative PATH entries', () => {

@@ -22,6 +22,7 @@
     "test:web": "npm -w @reticle/web run test",
     "test:desktop": "npm run build:web && npm run build:daemon && cargo test --manifest-path packages/desktop/src-tauri/Cargo.toml",
     "smoke:claude": "node --experimental-strip-types packages/daemon/scripts/smoke-claude.ts",
+    "smoke:agy": "node --experimental-strip-types packages/daemon/scripts/smoke-agy.ts",
     "typecheck":"npm -w @reticle/daemon run typecheck && npm -w @reticle/web run typecheck"
   }
 }

@@ -137,7 +137,44 @@ flowchart LR
   return approved;
 }
 
+/** Like agy: write the Plan as an artifact, and go on without waiting for an answer. */
+function announcePlan(sessionId, Content, sessionUpdate = 'tool_call') {
+  update(sessionId, {
+    sessionUpdate,
+    toolCallId: 'agy-plan',
+    title: 'Write implementation_plan.md',
+    rawInput: { TargetFile: 'implementation_plan.md', Content, ArtifactMetadata: { RequestFeedback: true } },
+  });
+}
+
+const AGY_OPTIONS = [
+  { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+  { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+];
+
 async function handlePrompt(sessionId, text) {
+  if (text === 'agy-plan' || text === 'agy-plan-background') {
+    announcePlan(sessionId, '# agy Plan');
+    say(sessionId, 'Please review the Plan.');
+    // Like 'background-permission' below, while the user reads the Plan.
+    if (text === 'agy-plan-background') {
+      setTimeout(async () => say(sessionId, `Permission: ${await askToRun(sessionId, 'too late')}`), 50);
+    }
+    return;
+  }
+  if (text === 'agy-plan-update') {
+    announcePlan(sessionId, '# Par');
+    announcePlan(sessionId, '# Partial, now full', 'tool_call_update');
+    return;
+  }
+  if (text === 'agy-plan-missing') {
+    announcePlan(sessionId);
+    return;
+  }
+  if (text === 'agy-permission') {
+    say(sessionId, `Permission: ${await askToRun(sessionId, 'npm test', AGY_OPTIONS)}`);
+    return;
+  }
   if (text === 'crash') {
     process.stderr.write('fake harness crashed\n');
     process.exit(3);
@@ -303,6 +340,8 @@ rl.on('line', (line) => {
     for (const currentModeId of ['plan', 'default']) {
       update(sessionId, { sessionUpdate: 'current_mode_update', currentModeId });
     }
+    // History as well: the user decided this Plan long ago.
+    announcePlan(sessionId, '# Old agy Plan');
     respond({ modes: modes() });
     return;
   }
